@@ -148,22 +148,20 @@ def check_file(name: str, data: bytes) -> str:
             if extension == ".docx" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
-def check_cities(raw: str, estado: str):
-    if estado not in UF_VALIDAS:
-        raise HTTPException(422, 'Selecione exatamente um estado: PA, AP ou TO.')
+def check_cities(raw: str):
     try:
         selected = json.loads(raw)
     except (ValueError, TypeError):
         raise HTTPException(422, "Selecione pelo menos uma cidade válida.")
-    if not isinstance(selected, list) or not (1 <= len(selected) <= 200):
-        raise HTTPException(422, "Selecione pelo menos uma cidade do estado escolhido.")
+    if not isinstance(selected, list) or not (1 <= len(selected) <= 400):
+        raise HTTPException(422, "Selecione pelo menos uma cidade em PA, AP ou TO.")
     unique = set()
     result = []
     for c in selected:
         if not isinstance(c, dict):
             raise HTTPException(422, "Cidade inválida.")
         uf, cod, name = c.get("uf"), str(c.get("id", "")), c.get("nome")
-        if (uf != estado or not re.fullmatch(r"\d{7}", cod)
+        if (not isinstance(uf, str) or uf not in UF_VALIDAS or not re.fullmatch(r"\d{7}", cod)
                 or not cod.startswith(UF_VALIDAS[uf]) or not isinstance(name, str)
                 or not (2 <= len(name.strip()) <= 90)):
             raise HTTPException(422, "Município inválido para o estado informado.")
@@ -171,12 +169,15 @@ def check_cities(raw: str, estado: str):
             unique.add(cod)
             result.append({"uf": uf, "id": cod, "nome": name.strip()})
     try:
-        official = {c["id"]: c for c in ibge_municipios(estado)}
+        official = {
+            uf: {city["id"]: city for city in ibge_municipios(uf)}
+            for uf in {city["uf"] for city in result}
+        }
     except (OSError, ValueError, KeyError) as exc:
         raise HTTPException(503, "Não foi possível validar os municípios agora. Tente novamente.") from exc
-    if any(c["id"] not in official for c in result):
-        raise HTTPException(422, "Selecione municípios válidos do estado escolhido.")
-    return [official[c["id"]] for c in result]
+    if any(c["id"] not in official[c["uf"]] for c in result):
+        raise HTTPException(422, "Selecione municípios válidos de PA, AP ou TO.")
+    return [official[c["uf"]][c["id"]] for c in result]
 
 
 def check_vehicles(raw: str):
@@ -235,7 +236,6 @@ def municipalities(uf: str):
 @app.post("/api/candidaturas", status_code=201)
 def save(request: Request, nome: str = Form(...), email: str = Form(...),
                telefone: str = Form(...), empresa: str = Form(""), cidades: str = Form(...),
-               uf: str = Form(...),
                capital: str = Form(...), veiculos: str = Form(...),
                observacoes: str = Form(""), consentimento: str = Form(...),
                site: str = Form(""), kof: UploadFile = File(...)):
@@ -259,7 +259,7 @@ def save(request: Request, nome: str = Form(...), email: str = Form(...),
         raise HTTPException(422, "Texto acima do limite permitido.")
     if capital not in CAPITAL or consentimento != "sim":
         raise HTTPException(422, "Selecione a faixa de capital de giro e aceite o tratamento dos dados.")
-    municipios = check_cities(cidades, uf)
+    municipios = check_cities(cidades)
     frota = check_vehicles(veiculos)
     data = kof.file.read(MAX_FILE_BYTES + 1)
     mime = check_file(kof.filename or "", data)
