@@ -1,0 +1,21 @@
+# Publica um serviço separado; preserva os indicadores J&T existentes.
+services:
+  - type: web
+    name: portal-franqueados-talentos
+    runtime: python
+    region: oregon
+    plan: free
+    repo: https://github.com/ErisonNeto/Portal-de-franqueado-talentos-
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: jt-central-reunioes-test
+          property: connectionString
+      - key: ADMIN_USER
+        value: jt-admin
+      - key: ADMIN_PASSWORD
+        generateValue: true
