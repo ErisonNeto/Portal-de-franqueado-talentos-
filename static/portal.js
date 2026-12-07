@@ -10,28 +10,33 @@ async function loadCities(uf){
  if(!response.ok)throw Error('Não foi possível consultar a lista de cidades do '+stateNames[uf]+'.');
  municipalityCache[uf]=await response.json();
 }
+let stateChangeVersion=0;
 async function onStatesChange(){
- const states=ufs(); $('cityPicker').hidden=!states.length;
+ const version=++stateChangeVersion;
+ const states=ufs();
+ $('citySearch').value=''; $('cityPicker').hidden=!states.length;
  $('cityHint').textContent=states.length?'Carregando cidades do IBGE...':'Selecione um estado para começar.';
  for(const [id,c] of selectCities){if(!states.includes(c.uf))selectCities.delete(id)}
+ render();
  if(states.length){
   const results=await Promise.allSettled(states.map(loadCities));
+  if(version!==stateChangeVersion)return;
   const failures=results.filter(x=>x.status==='rejected');
   $('cityHint').textContent=failures.length?'Algumas cidades não foram carregadas. Altere o estado para tentar novamente.':'Use a busca para encontrar e selecionar seus municípios.';
  }
  render();
 }
 function render(){
- const states=ufs();const q=$('citySearch').value.trim().toLocaleLowerCase('pt-BR');
+ const states=ufs();const normalize=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('pt-BR');const q=normalize($('citySearch').value.trim());
  const all=states.flatMap(uf=>municipalityCache[uf]||[]);
- const filtered=all.filter(c=>c.nome.toLocaleLowerCase('pt-BR').includes(q));
- const shown=filtered.slice(0,85);
+ const filtered=all.filter(c=>normalize(c.nome).includes(q));
+ const shown=filtered;
  $('cityResults').replaceChildren();
  if(!shown.length){const p=document.createElement('p');p.className='hint';p.textContent=all.length?'Nenhuma cidade encontrada.':'Aguardando seleção de estados.';$('cityResults').append(p)}
  for(const c of shown){
    const label=document.createElement('label');label.className='city-option';
    const input=document.createElement('input');input.type='checkbox';input.checked=selectCities.has(String(c.id));
-   input.addEventListener('change',()=>{if(input.checked){if(selectCities.size>=120){input.checked=false;$('cityHint').textContent='Limite de 120 cidades por cadastro.';return}selectCities.set(String(c.id),c)}else{selectCities.delete(String(c.id))}render()});
+   input.addEventListener('change',()=>{if(input.checked){if(!ufs().includes(c.uf)){input.checked=false;return}selectCities.set(String(c.id),c)}else{selectCities.delete(String(c.id))}render()});
    const name=document.createElement('span');name.textContent=c.nome;
    const small=document.createElement('small');small.textContent=c.uf;
    label.append(input,name,small);$('cityResults').append(label);
@@ -48,20 +53,22 @@ function render(){
  updateProgress();
 }
 function vehicles(){return {'HR':Number($('vhr').value),'3/4':Number($('v34').value),'FIORINO':Number($('vfi').value)}}
-function updateProgress(){const f=new FormData(form);let n=0; if(f.get('nome')&&f.get('email')&&f.get('telefone'))n++;if(selectCities.size)n++;if(f.get('capital')&&Object.values(vehicles()).some(v=>v>0))n++;if($('kof').files.length&&$('consent').checked)n++;$('progress').style.width=(n*25)+'%'}
+function updateProgress(){const f=new FormData(form);let n=0; if(f.get('nome')&&f.get('email')&&f.get('telefone'))n++;if(selectCities.size)n++;if(f.get('capital')&&Object.values(vehicles()).some(v=>v>0))n++;if($('kof').files.length&&$('consent').checked)n++;$('progress').className='progress-'+n}
 for(const el of document.querySelectorAll('input[name="uf"]'))el.addEventListener('change',onStatesChange);
 $('citySearch').addEventListener('input',render);
 $('kof').addEventListener('change',()=>{$('fileLabel').textContent=$('kof').files[0]?.name||'Clique para selecionar seu KOF';updateProgress()});
 form.addEventListener('input',updateProgress);form.addEventListener('change',updateProgress);
 form.addEventListener('submit',async ev=>{
  ev.preventDefault();const msg=$('message');msg.textContent='';
- if(!form.checkValidity()){msg.textContent='Preencha os campos obrigatórios e confira o e-mail informado.';form.reportValidity();return}
- if(!selectCities.size){msg.textContent='Selecione pelo menos uma cidade de atuação.';return}
- const fleet=vehicles();if(Object.values(fleet).some(v=>!Number.isInteger(v)||v<0||v>999)||!Object.values(fleet).some(v=>v>0)){msg.textContent='Informe pelo menos um veículo disponível, com quantidade válida.';return}
- const file=$('kof').files[0];if(!file||file.size>8*1024*1024||!['pdf','docx','xlsx'].includes(file.name.split('.').pop().toLowerCase())){msg.textContent='O KOF deve ser PDF, DOCX ou XLSX com até 8 MB.';return}
- const data=new FormData(form);data.set('cidades',JSON.stringify([...selectCities.values()]));data.set('veiculos',JSON.stringify(fleet));data.set('consentimento',$('consent').checked?'sim':'nao');data.set('site','');
+ const fail=(message,field)=>{msg.textContent=message;if(field){field.scrollIntoView({behavior:'smooth',block:'center'});field.focus({preventScroll:true})}else msg.scrollIntoView({behavior:'smooth',block:'center'});};
+ if(!form.checkValidity()){const invalid=form.querySelector(':invalid');fail('Preencha o campo obrigatório: '+(invalid?.closest('label')?.querySelector('span')?.textContent?.trim()||invalid?.name||'dados do cadastro')+'.',invalid);form.reportValidity();return}
+ const uf=ufs()[0];if(!uf){fail('Selecione um estado de atuação.',document.querySelector('input[name="uf"]'));return}
+ if(!selectCities.size||[...selectCities.values()].some(c=>c.uf!==uf)){fail('Selecione pelo menos uma cidade do estado escolhido.',$('citySearch'));return}
+ const fleet=vehicles();if(Object.values(fleet).some(v=>!Number.isInteger(v)||v<0||v>999)||!Object.values(fleet).some(v=>v>0)){fail('Informe pelo menos um veículo disponível, com quantidade válida.',$('vhr'));return}
+ const file=$('kof').files[0];if(!file||file.size>8*1024*1024||!['pdf','docx','xlsx'].includes(file.name.split('.').pop().toLowerCase())){fail('O KOF deve ser PDF, DOCX ou XLSX com até 8 MB.',$('kof'));return}
+ const data=new FormData(form);data.set('uf',uf);data.set('cidades',JSON.stringify([...selectCities.values()]));data.set('veiculos',JSON.stringify(fleet));data.set('consentimento',$('consent').checked?'sim':'nao');data.set('site','');
  $('submitBtn').disabled=true;$('submitBtn').textContent='Enviando cadastro...';
- try{const r=await fetch('/api/candidaturas',{method:'POST',body:data});const result=await r.json();if(!r.ok)throw Error(typeof result.detail==='string'?result.detail:'Não foi possível enviar o cadastro.');$('protocol').textContent=result.protocolo;form.hidden=true;$('successPanel').hidden=false;$('successPanel').scrollIntoView({behavior:'smooth'});
- }catch(e){msg.textContent=e.message||'Erro de conexão. Tente novamente.'}finally{$('submitBtn').disabled=false;$('submitBtn').innerHTML='Enviar cadastro <span>→</span>'}
+ try{const r=await fetch('/api/candidaturas',{method:'POST',body:data});const result=await r.json().catch(()=>null);if(!r.ok||!result?.protocolo){const detail=result?.detail;throw Error(typeof detail==='string'?detail:Array.isArray(detail)?detail.map(x=>x.msg).join('; '):'Não foi possível confirmar a gravação do cadastro (HTTP '+r.status+'). Tente novamente.');}$('protocol').textContent=result.protocolo;form.hidden=true;$('successPanel').hidden=false;$('successPanel').scrollIntoView({behavior:'smooth'});
+ }catch(e){fail(e.message||'Erro de conexão. Tente novamente.')}finally{$('submitBtn').disabled=false;$('submitBtn').innerHTML='Enviar cadastro <span>→</span>'}
 });
 $('newForm').addEventListener('click',()=>{form.reset();selectCities.clear();$('citySearch').value='';$('successPanel').hidden=true;form.hidden=false;$('fileLabel').textContent='Clique para selecionar seu KOF';onStatesChange();window.scrollTo({top:0,behavior:'smooth'})});

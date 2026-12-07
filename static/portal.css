@@ -33,8 +33,8 @@ legend{font-size:15px;font-weight:850;width:100%;padding:0;display:flex;align-it
 .fields label>span,.admin-filters label>span,.field-heading,.city-picker>label{font-size:12px;font-weight:700;color:#344054;display:block;margin-bottom:8px}
 .fields b,.field-heading b,.city-picker b,.consent b{color:var(--jt-red)}
 em{font-size:11px;font-style:normal;font-weight:450;color:#98a2b3}
-input:not([type=checkbox]):not([type=file]),select,textarea{width:100%;min-width:0;border:1px solid #dce1e7;background:#fff;color:var(--text);border-radius:10px;padding:12px 13px;outline:none;transition:border .15s,box-shadow .15s;font-size:13px;min-height:45px}
-input:not([type=checkbox]):not([type=file]):focus,select:focus,textarea:focus{border-color:#d71920;box-shadow:0 0 0 3px rgba(215,25,32,.10)}
+input:not([type=checkbox]):not([type=file]):not([type=radio]),select,textarea{width:100%;min-width:0;border:1px solid #dce1e7;background:#fff;color:var(--text);border-radius:10px;padding:12px 13px;outline:none;transition:border .15s,box-shadow .15s;font-size:13px;min-height:45px}
+input:not([type=checkbox]):not([type=file]):not([type=radio]):focus,select:focus,textarea:focus{border-color:#d71920;box-shadow:0 0 0 3px rgba(215,25,32,.10)}
 input::placeholder,textarea::placeholder{color:#98a2b3}textarea{resize:vertical}
 .hint{font-size:12px;color:var(--muted);line-height:1.65;margin:0 0 18px}.space-top{margin-top:24px}
 .uf-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
@@ -89,3 +89,5 @@ footer{display:flex;justify-content:space-between;gap:16px;width:min(1240px,calc
 .admin-card .hint{margin:15px 0}.admin-card .hint.error{color:#b42318}
 @media(max-width:1020px){.layout{grid-template-columns:1fr;max-width:770px}.intro{padding:0 5px}.intro h2{max-width:650px}.info-list{grid-template-columns:repeat(3,1fr);margin:22px 0}.info-item{align-items:flex-start}.privacy-side{max-width:100%;margin-bottom:5px}.admin-filters{grid-template-columns:1fr 1fr}.admin-filters label:first-child{grid-column:span 2}.admin-filters button{align-self:end}}
 @media(max-width:640px){.layout,.admin-main{width:calc(100% - 24px);margin-top:22px}.topbar-inner{padding:28px 16px;gap:12px}.topbar-symbol{width:50px;height:50px;font-size:18px}.topbar h1{font-size:27px}.intro h2{font-size:27px}.info-list{grid-template-columns:1fr;gap:15px}.info-item .info-number{width:40px;height:40px}.form-head{padding:23px 19px 19px}.mandatory{display:none}fieldset{padding:23px 19px 26px}.fields.two,.city-results{grid-template-columns:1fr}.uf-grid{grid-template-columns:1fr;gap:8px}.uf-box{padding:9px 12px}.uf-box small{display:none}.form-footer{padding:20px;flex-direction:column;align-items:stretch}.form-footer .btn-primary{width:100%}.privacy-side{display:none}footer{display:grid;gap:7px;font-size:10px}.metrics{grid-template-columns:1fr}.admin-overview{align-items:flex-start;flex-direction:column}.admin-filters{grid-template-columns:1fr}.admin-filters label:first-child{grid-column:span 1}.paginate{justify-content:space-between;gap:5px}.admin-card{padding:16px}.admin-topbar .topbar-inner{flex-direction:column;align-items:flex-start}}
+
+.progress-track span{width:0}.progress-track .progress-1{width:25%}.progress-track .progress-2{width:50%}.progress-track .progress-3{width:75%}.progress-track .progress-4{width:100%}.hint.error{color:#b42318}

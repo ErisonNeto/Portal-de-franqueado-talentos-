@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import re
 import time
@@ -35,6 +36,7 @@ VEHICLES = {"HR", "3/4", "FIORINO"}
 STATUS = {"novo", "em_analise", "contatado", "aprovado", "nao_aprovado"}
 security = HTTPBasic(auto_error=False)
 app = FastAPI(title="Portal de Talentos de Franqueados | J&T", docs_url=None, redoc_url=None)
+logger = logging.getLogger('uvicorn.error')
 rate = defaultdict(deque)
 _schema_lock = Lock()
 _schema_ready = False
@@ -146,27 +148,35 @@ def check_file(name: str, data: bytes) -> str:
             if extension == ".docx" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
-def check_cities(raw: str):
+def check_cities(raw: str, estado: str):
+    if estado not in UF_VALIDAS:
+        raise HTTPException(422, 'Selecione exatamente um estado: PA, AP ou TO.')
     try:
         selected = json.loads(raw)
     except (ValueError, TypeError):
         raise HTTPException(422, "Selecione pelo menos uma cidade válida.")
-    if not isinstance(selected, list) or not (1 <= len(selected) <= 120):
-        raise HTTPException(422, "Selecione entre 1 e 120 cidades.")
+    if not isinstance(selected, list) or not (1 <= len(selected) <= 200):
+        raise HTTPException(422, "Selecione pelo menos uma cidade do estado escolhido.")
     unique = set()
     result = []
     for c in selected:
         if not isinstance(c, dict):
             raise HTTPException(422, "Cidade inválida.")
         uf, cod, name = c.get("uf"), str(c.get("id", "")), c.get("nome")
-        if (uf not in UF_VALIDAS or not re.fullmatch(r"\d{7}", cod)
+        if (uf != estado or not re.fullmatch(r"\d{7}", cod)
                 or not cod.startswith(UF_VALIDAS[uf]) or not isinstance(name, str)
                 or not (2 <= len(name.strip()) <= 90)):
             raise HTTPException(422, "Município inválido para o estado informado.")
         if cod not in unique:
             unique.add(cod)
             result.append({"uf": uf, "id": cod, "nome": name.strip()})
-    return result
+    try:
+        official = {c["id"]: c for c in ibge_municipios(estado)}
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(503, "Não foi possível validar os municípios agora. Tente novamente.") from exc
+    if any(c["id"] not in official for c in result):
+        raise HTTPException(422, "Selecione municípios válidos do estado escolhido.")
+    return [official[c["id"]] for c in result]
 
 
 def check_vehicles(raw: str):
@@ -223,8 +233,9 @@ def municipalities(uf: str):
 
 
 @app.post("/api/candidaturas", status_code=201)
-async def save(request: Request, nome: str = Form(...), email: str = Form(...),
+def save(request: Request, nome: str = Form(...), email: str = Form(...),
                telefone: str = Form(...), empresa: str = Form(""), cidades: str = Form(...),
+               uf: str = Form(...),
                capital: str = Form(...), veiculos: str = Form(...),
                observacoes: str = Form(""), consentimento: str = Form(...),
                site: str = Form(""), kof: UploadFile = File(...)):
@@ -248,22 +259,26 @@ async def save(request: Request, nome: str = Form(...), email: str = Form(...),
         raise HTTPException(422, "Texto acima do limite permitido.")
     if capital not in CAPITAL or consentimento != "sim":
         raise HTTPException(422, "Selecione a faixa de capital de giro e aceite o tratamento dos dados.")
-    municipios = check_cities(cidades)
+    municipios = check_cities(cidades, uf)
     frota = check_vehicles(veiculos)
-    data = await kof.read(MAX_FILE_BYTES + 1)
+    data = kof.file.read(MAX_FILE_BYTES + 1)
     mime = check_file(kof.filename or "", data)
     safe_name = re.sub(r"[^\w.\- ]", "_", Path(kof.filename or "").name)[:190]
     identifier = uuid.uuid4()
-    with conn() as db:
-        ensure_schema(db)
-        with db.cursor() as cur:
-            cur.execute("""INSERT INTO portal_talentos.candidatos
-                (id, nome, email, telefone, empresa, cidades, capital_faixa, veiculos,
-                 observacoes, kof_nome, kof_mime, kof_sha256, kof_conteudo)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (identifier, nome, email.lower(), telefone, empresa, Jsonb(municipios), capital,
-                 Jsonb(frota), observacoes, safe_name, mime, hashlib.sha256(data).hexdigest(), data))
-        db.commit()
+    try:
+        with conn() as db:
+            ensure_schema(db)
+            with db.cursor() as cur:
+                cur.execute("""INSERT INTO portal_talentos.candidatos
+                    (id, nome, email, telefone, empresa, cidades, capital_faixa, veiculos,
+                     observacoes, kof_nome, kof_mime, kof_sha256, kof_conteudo)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (identifier, nome, email.lower(), telefone, empresa, Jsonb(municipios), capital,
+                     Jsonb(frota), observacoes, safe_name, mime, hashlib.sha256(data).hexdigest(), data))
+            db.commit()
+    except psycopg.Error as exc:
+        logger.error('Falha na transação do Portal de Talentos; SQLSTATE=%s', exc.sqlstate or 'unknown')
+        raise HTTPException(503, 'O banco não confirmou o cadastro. Nenhum protocolo foi emitido. Tente novamente.') from exc
     window.append(now)
     return {"protocolo": str(identifier), "mensagem": "Cadastro recebido com sucesso."}
 

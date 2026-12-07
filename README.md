@@ -27,3 +27,6 @@ Anexos são armazenados no próprio PostgreSQL (bytea) e podem afetar a cota de 
 
 ### Exportação administrativa
 O botão **Exportar Excel** usa os filtros de estado, etapa e busca. O arquivo contém todos os cadastros correspondentes, com abas `Cadastros` e `Cidades de atuação`. O KOF permanece no PostgreSQL e é baixado separadamente pela área administrativa. O formulário público não possui exportação, e todos os endpoints administrativos exigem autenticação. O endpoint `/health` valida a conexão real ao PostgreSQL.
+
+### Regra de abrangência
+Cada cadastro permite somente um estado (PA, AP ou TO), com múltiplos municípios daquele estado. A API valida o estado e os códigos IBGE. Se houver interesse em outro estado, é necessário um novo cadastro. O protocolo só é emitido após o commit no PostgreSQL.
