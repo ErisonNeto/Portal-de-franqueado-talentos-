@@ -1,0 +1,26 @@
+# Portal de Talentos — Franqueados J&T Express
+
+Portal para cadastramento de interessados em atuar como franqueados nas cidades do Pará (PA), Amapá (AP) e Tocantins (TO).
+
+O projeto mantém a identidade dos dashboards regionais J&T: vermelho #d71920, fundo cinza-claro, cards brancos arredondados e interface responsiva.
+
+## Funcionalidades previstas
+- Cadastro de contato, cidades/estados de atuação, faixa de capital de giro e frota (HR, 3/4 e Fiorino).
+- Upload obrigatório do KOF (PDF/DOCX/XLSX).
+- Área administrativa protegida para pesquisar candidaturas, alterar status, baixar KOF e exportar CSV.
+- FastAPI + PostgreSQL Render (schema isolado `portal_talentos`).
+
+## Executar
+```sh
+pip install -r requirements.txt
+uvicorn main:app --host 0.0.0.0 --port 8000
+```
+
+Variáveis de ambiente: `DATABASE_URL`, `ADMIN_USER`, `ADMIN_PASSWORD`. Não grave senhas no GitHub.
+
+**Banco temporário:** o banco Render `jt-central-reunioes-test` expira em **31/12/2026**. Faça backup e migre antes dessa data.
+
+## Render
+Runtime Python; build `pip install -r requirements.txt`; start `uvicorn main:app --host 0.0.0.0 --port $PORT`. O serviço exige `DATABASE_URL` para receber cadastros; sem ela, retorna 503 e não finge persistência.
+
+Anexos são armazenados no próprio PostgreSQL (bytea) e podem afetar a cota de espaço. Não use o disco efêmero do Render. Para produção, adicione antimalware, autenticação corporativa, retenção LGPD e proteção anti-spam distribuída.
