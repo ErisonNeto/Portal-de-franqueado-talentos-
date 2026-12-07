@@ -24,7 +24,7 @@ async function load(){
   const city=document.createElement('div');city.append(text('strong',c.cidades.map(x=>x.nome+'/'+x.uf).join(', ')));tr.append(cell(city));
   tr.append(cell(capital[c.capital]||c.capital));
   tr.append(cell('HR '+(c.veiculos.HR||0)+' · 3/4 '+(c.veiculos['3/4']||0)+' · Fiorino '+(c.veiculos.FIORINO||0)));
-  const link=document.createElement('a');link.href='/api/admin/candidaturas/'+encodeURIComponent(c.id)+'/kof';link.textContent='Baixar KOF ↓';link.title=c.kof_nome;tr.append(cell(link));
+  const link=document.createElement('a');link.href='/api/admin/candidaturas/'+encodeURIComponent(c.id)+'/cof';link.textContent='Baixar COF ↓';link.title=c.kof_nome;tr.append(cell(link));
   const select=document.createElement('select');select.setAttribute('aria-label','Alterar etapa de '+c.nome);
   for(const [v,l] of Object.entries(statuses)){const op=document.createElement('option');op.value=v;op.textContent=l;op.selected=v===c.status;select.append(op)}
   select.addEventListener('change',async()=>{select.disabled=true;try{const r=await fetch('/api/admin/candidaturas/'+c.id+'/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({status:select.value})});if(!r.ok)throw Error('Falha ao alterar status.');$('adminMessage').textContent='Etapa atualizada.';}catch(e){$('adminMessage').textContent=e.message;select.value=c.status}finally{select.disabled=false}});

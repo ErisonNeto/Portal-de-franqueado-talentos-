@@ -129,7 +129,7 @@ def admin(credentials: HTTPBasicCredentials | None = Depends(security)):
 def check_file(name: str, data: bytes) -> str:
     extension = Path(name).suffix.lower()
     if not data or len(data) > MAX_FILE_BYTES or extension not in {".pdf", ".docx", ".xlsx"}:
-        raise HTTPException(422, "KOF obrigatório: PDF, DOCX ou XLSX de até 8 MB.")
+        raise HTTPException(422, "COF obrigatório: PDF, DOCX ou XLSX de até 8 MB.")
     if extension == ".pdf":
         if not data.startswith(b"%PDF-"):
             raise HTTPException(422, "O conteúdo não corresponde a um PDF válido.")
@@ -143,7 +143,7 @@ def check_file(name: str, data: bytes) -> str:
             if len(names) > 1200 or sum(info.file_size for info in archive.infolist()) > 40 * 1024 * 1024:
                 raise ValueError("Arquivo expandido excessivo")
     except (ValueError, zipfile.BadZipFile, OSError) as exc:
-        raise HTTPException(422, "O arquivo KOF não é um DOCX/XLSX válido.") from exc
+        raise HTTPException(422, "O arquivo COF não é um DOCX/XLSX válido.") from exc
     return ("application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             if extension == ".docx" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
@@ -341,7 +341,8 @@ def update_status(candidate_id: uuid.UUID, payload: StatusPayload, _: bool = Dep
     return {"ok": True}
 
 
-@app.get("/api/admin/candidaturas/{candidate_id}/kof")
+@app.get("/api/admin/candidaturas/{candidate_id}/kof", include_in_schema=False)
+@app.get("/api/admin/candidaturas/{candidate_id}/cof")
 def download(candidate_id: uuid.UUID, _: bool = Depends(admin)):
     with conn() as db:
         ensure_schema(db)
@@ -350,7 +351,7 @@ def download(candidate_id: uuid.UUID, _: bool = Depends(admin)):
             row = cur.fetchone()
     if not row:
         raise HTTPException(404, "Documento não encontrado.")
-    name = re.sub(r"[^A-Za-z0-9._-]", "_", row[0]) or "KOF.pdf"
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", row[0]) or "COF.pdf"
     return Response(bytes(row[1]), media_type="application/octet-stream",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
@@ -360,7 +361,7 @@ def export_csv(_: bool = Depends(admin)):
     buffer = io.StringIO()
     writer = csv.writer(buffer, delimiter=";")
     writer.writerow(["Data", "Nome", "E-mail", "Telefone", "Empresa", "Cidades",
-                     "Capital de giro", "HR", "3/4", "Fiorino", "Status", "KOF", "Observações"])
+                     "Capital de giro", "HR", "3/4", "Fiorino", "Status", "COF", "Observações"])
     with conn() as db:
         ensure_schema(db)
         with db.cursor() as cur:
@@ -382,7 +383,7 @@ def export_csv(_: bool = Depends(admin)):
 
 @app.get("/api/admin/exportar.xlsx")
 def export_excel(status: str = "", uf: str = "", busca: str = "", _: bool = Depends(admin)):
-    """Export all matching registrations; never expose raw KOF bytes in the workbook."""
+    """Export all matching registrations; never expose raw COF bytes in the workbook."""
     from datetime import timezone, timedelta
     from openpyxl import Workbook
     from openpyxl.cell import WriteOnlyCell
@@ -448,7 +449,7 @@ def export_excel(status: str = "", uf: str = "", busca: str = "", _: bool = Depe
     headings = ["Protocolo", "Data de cadastro (BRT)", "Nome", "E-mail", "Telefone / WhatsApp",
                 "Empresa / Razão social", "Estados", "Cidades de atuação", "Capital de giro",
                 "HR", "Caminhão 3/4", "Fiorino", "Total de veículos", "Status",
-                "Nome do KOF", "Observações", "Consentimento (BRT)"]
+                "Nome do COF", "Observações", "Consentimento (BRT)"]
     city_headers = ["Protocolo", "Nome", "UF", "Município", "Código IBGE"]
     setup(ws, headings, [39, 23, 31, 36, 24, 33, 15, 65, 31, 10, 15, 12, 18, 19, 38, 60, 23])
     setup(cities_ws, city_headers, [39, 34, 9, 35, 17])
