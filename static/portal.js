@@ -14,7 +14,7 @@ let stateChangeVersion=0;
 async function onStatesChange(){
  const version=++stateChangeVersion;
  const states=ufs();
- $('citySearch').value=''; $('cityPicker').hidden=!states.length;
+ $('citySearch').textContent=''; $('cityPicker').hidden=!states.length;
  $('cityHint').textContent=states.length?'Carregando cidades do IBGE...':'Selecione um estado para começar.';
  for(const [id,c] of selectCities){if(!states.includes(c.uf))selectCities.delete(id)}
  render();
@@ -26,9 +26,11 @@ async function onStatesChange(){
  }
  render();
 }
-function render(){
- const states=ufs();const normalize=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('pt-BR');const q=normalize($('citySearch').value.trim());
+function render(preserveScroll=false){
+ const previousScroll=$('cityResults').scrollTop;
+ const states=ufs();const normalize=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('pt-BR');const q=normalize($('citySearch').textContent.trim());
  const all=states.flatMap(uf=>municipalityCache[uf]||[]);
+ $('clearCitySearch').hidden=!q;
  const filtered=all.filter(c=>normalize(c.nome).includes(q));
  const shown=filtered;
  $('cityResults').replaceChildren();
@@ -36,7 +38,7 @@ function render(){
  for(const c of shown){
    const label=document.createElement('label');label.className='city-option';
    const input=document.createElement('input');input.type='checkbox';input.checked=selectCities.has(String(c.id));
-   input.addEventListener('change',()=>{if(input.checked){if(!ufs().includes(c.uf)){input.checked=false;return}selectCities.set(String(c.id),c)}else{selectCities.delete(String(c.id))}render()});
+   input.addEventListener('change',()=>{if(input.checked){if(!ufs().includes(c.uf)){input.checked=false;return}selectCities.set(String(c.id),c)}else{selectCities.delete(String(c.id))}render(true)});
    const name=document.createElement('span');name.textContent=c.nome;
    const small=document.createElement('small');small.textContent=c.uf;
    label.append(input,name,small);$('cityResults').append(label);
@@ -48,14 +50,18 @@ function render(){
   const chip=document.createElement('span');chip.className='city-chip';
   const txt=document.createElement('span');txt.textContent=c.nome+' / '+c.uf;
   const btn=document.createElement('button');btn.type='button';btn.textContent='×';btn.setAttribute('aria-label','Remover '+c.nome);
-  btn.onclick=()=>{selectCities.delete(String(c.id));render()};chip.append(txt,btn);$('selectedCities').append(chip);
+  btn.onclick=()=>{selectCities.delete(String(c.id));render(true)};chip.append(txt,btn);$('selectedCities').append(chip);
  }
+ if(preserveScroll)$('cityResults').scrollTop=previousScroll;
  updateProgress();
 }
 function vehicles(){return {'HR':Number($('vhr').value),'3/4':Number($('v34').value),'FIORINO':Number($('vfi').value)}}
 function updateProgress(){const f=new FormData(form);let n=0; if(f.get('nome')&&f.get('email')&&f.get('telefone'))n++;if(selectCities.size)n++;if(f.get('capital')&&Object.values(vehicles()).some(v=>v>0))n++;if($('kof').files.length&&$('consent').checked)n++;$('progress').className='progress-'+n}
 for(const el of document.querySelectorAll('input[name="uf"]'))el.addEventListener('change',onStatesChange);
-$('citySearch').addEventListener('input',render);
+$('citySearch').addEventListener('input',()=>render());
+$('citySearch').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();return}if(e.key==='Escape'){e.preventDefault();$('citySearch').textContent='';render()}});
+$('citySearch').addEventListener('paste',e=>{e.preventDefault();const value=(e.clipboardData?.getData('text/plain')||'').replace(/\s+/g,' ').slice(0,100);$('citySearch').textContent=value;render()});
+$('clearCitySearch').addEventListener('click',()=>{$('citySearch').textContent='';render();$('citySearch').focus()});
 $('kof').addEventListener('change',()=>{$('fileLabel').textContent=$('kof').files[0]?.name||'Clique para selecionar seu KOF';updateProgress()});
 form.addEventListener('input',updateProgress);form.addEventListener('change',updateProgress);
 form.addEventListener('submit',async ev=>{
@@ -71,4 +77,4 @@ form.addEventListener('submit',async ev=>{
  try{const r=await fetch('/api/candidaturas',{method:'POST',body:data});const result=await r.json().catch(()=>null);if(!r.ok||!result?.protocolo){const detail=result?.detail;throw Error(typeof detail==='string'?detail:Array.isArray(detail)?detail.map(x=>x.msg).join('; '):'Não foi possível confirmar a gravação do cadastro (HTTP '+r.status+'). Tente novamente.');}$('protocol').textContent=result.protocolo;form.hidden=true;$('successPanel').hidden=false;$('successPanel').scrollIntoView({behavior:'smooth'});
  }catch(e){fail(e.message||'Erro de conexão. Tente novamente.')}finally{$('submitBtn').disabled=false;$('submitBtn').innerHTML='Enviar cadastro <span>→</span>'}
 });
-$('newForm').addEventListener('click',()=>{form.reset();selectCities.clear();$('citySearch').value='';$('successPanel').hidden=true;form.hidden=false;$('fileLabel').textContent='Clique para selecionar seu KOF';onStatesChange();window.scrollTo({top:0,behavior:'smooth'})});
+$('newForm').addEventListener('click',()=>{form.reset();selectCities.clear();$('citySearch').textContent='';$('successPanel').hidden=true;form.hidden=false;$('fileLabel').textContent='Clique para selecionar seu KOF';onStatesChange();window.scrollTo({top:0,behavior:'smooth'})});
