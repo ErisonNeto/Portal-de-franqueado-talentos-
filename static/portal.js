@@ -64,67 +64,70 @@ $('citySearch').addEventListener('input',()=>render());
 $('citySearch').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();return}if(e.key==='Escape'){e.preventDefault();$('citySearch').textContent='';render()}});
 $('citySearch').addEventListener('paste',e=>{e.preventDefault();const value=(e.clipboardData?.getData('text/plain')||'').replace(/\s+/g,' ').slice(0,100);$('citySearch').textContent=value;render()});
 $('clearCitySearch').addEventListener('click',()=>{$('citySearch').textContent='';render();$('citySearch').focus()});
-let cofId=null,cofAccess=false,submitting=false,readingId=null,totalPages=0,pagesRead=0,minSeconds=15;
-let loaded=false,bottom=false,seconds=0,timer=null,busy=false;
+let cofId=null,cofAccess=false,submitting=false,readingId=null,totalPages=0;
+let loaded=0,busy=false,finishing=false,readerGeneration=0,urls=[],endReached=false;
 function syncSubmit(){ $('submitBtn').disabled=submitting||!cofAccess||!$('cofConfirm').checked; }
-function saved(){try{return sessionStorage.getItem('jt-cof:'+cofId)}catch{return null}}
-function remember(){try{if(readingId)sessionStorage.setItem('jt-cof:'+cofId,readingId);else sessionStorage.removeItem('jt-cof:'+cofId)}catch{}}
-function stopTimer(){if(timer!==null){clearInterval(timer);timer=null}}
-function resetReader(){stopTimer();readingId=null;totalPages=0;pagesRead=0;loaded=false;bottom=false;seconds=0;cofAccess=false;$('cofReader').hidden=true;$('cofConfirm').checked=false;$('cofConfirm').disabled=true;$('cofPageImage').removeAttribute('src');syncSubmit()}
-function syncReader(){
- $('cofPageLabel').textContent=cofAccess?'Leitura concluída':'Página '+Math.min(pagesRead+1,totalPages)+' de '+totalPages;
- $('cofPageCount').textContent=pagesRead+' / '+totalPages+' concluídas';
- $('cofProgress').max=totalPages||1;$('cofProgress').value=pagesRead;
- $('cofNext').textContent=pagesRead+1===totalPages?'Concluir leitura do COF':'Concluir página e avançar →';
- $('cofNext').disabled=busy||cofAccess||!loaded||!bottom||seconds>0;
- $('cofNext').hidden=cofAccess;$('cofRetry').hidden=cofAccess||loaded||busy;
- $('cofConfirm').disabled=!cofAccess;if(!cofAccess)$('cofConfirm').checked=false;
- if(cofAccess){$('cofPageHint').textContent='Todas as páginas foram concluídas. Confirme a leitura abaixo.';$('cofPageScroll').hidden=true;}
- else if(loaded)$('cofPageHint').textContent=seconds>0?'Tempo mínimo: '+seconds+' s. Leia até o final da página.':!bottom?'Role até o final da página para continuar.':'Confirme a leitura desta página para avançar.';
- syncSubmit();updateProgress();
-}
-function checkBottom(){const el=$('cofPageScroll');if(loaded&&el.scrollTop+el.clientHeight>=el.scrollHeight-4){bottom=true;syncReader()}}
+function saved(){try{return sessionStorage.getItem('jt-cof-scroll:'+cofId)}catch{return null}}
+function remember(){try{if(readingId)sessionStorage.setItem('jt-cof-scroll:'+cofId,readingId);else sessionStorage.removeItem('jt-cof-scroll:'+cofId)}catch{}}
+function clearPages(){for(const url of urls)URL.revokeObjectURL(url);urls=[];$('cofPages').replaceChildren()}
+function resetReader(){readerGeneration++;clearPages();readingId=null;totalPages=0;loaded=0;busy=false;finishing=false;endReached=false;cofAccess=false;$('cofReader').hidden=true;$('cofConfirm').checked=false;$('cofConfirm').disabled=true;syncSubmit()}
+function apply(d){readingId=d.leitura_id;totalPages=d.total_paginas;cofAccess=Boolean(d.concluida);remember();$('cofConfirm').disabled=!cofAccess;if(cofAccess){$('cofProgress').value=100;$('cofPageLabel').textContent='Final do documento alcançado';$('cofPageHint').textContent='Agora confirme a leitura abaixo.';$('cofRetry').hidden=true;}syncSubmit();updateProgress()}
 async function postCof(path,payload,binary=false){
  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),cache:'no-store'});
- if(!r.ok){const d=await r.json().catch(()=>null);const e=Error(typeof d?.detail==='string'?d.detail:'Não foi possível continuar a leitura.');e.status=r.status;throw e}
+ if(!r.ok){const d=await r.json().catch(()=>null);const e=Error(typeof d?.detail==='string'?d.detail:'Não foi possível carregar o COF.');e.status=r.status;throw e}
  return binary?await r.blob():await r.json();
 }
-function apply(d){readingId=d.leitura_id;totalPages=d.total_paginas;pagesRead=d.paginas_lidas;minSeconds=d.tempo_minimo;cofAccess=Boolean(d.concluida);remember();syncReader()}
-function requestPage(){return {documento_id:cofId,leitura_id:readingId,pagina:pagesRead+1}}
-async function loadPage(){
- if(!readingId||cofAccess)return;
- stopTimer();busy=true;loaded=false;bottom=false;seconds=minSeconds;
- $('cofPageScroll').hidden=false;$('cofPageImage').removeAttribute('src');$('cofPageHint').textContent='Carregando página...';syncReader();
- try{
-  const blob=await postCof('/api/cof/leitura/pagina',requestPage(),true);
-  const url=URL.createObjectURL(blob);const img=$('cofPageImage');
-  await new Promise((resolve,reject)=>{img.onload=()=>{URL.revokeObjectURL(url);resolve()};img.onerror=()=>{URL.revokeObjectURL(url);reject(Error('Não foi possível exibir a página.'))};img.src=url});
-  $('cofPageScroll').scrollTop=0;loaded=true;busy=false;seconds=minSeconds;checkBottom();syncReader();
-  timer=setInterval(()=>{if(document.hidden||!document.hasFocus())return;if(seconds>0)seconds--;syncReader();if(seconds===0)stopTimer()},1000);
- }catch(e){busy=false;loaded=false;syncReader();$('cofPageHint').textContent=e.message;if(e.status===409){readingId=null;remember();$('cofReader').hidden=true;$('cofStatus').textContent=e.message;}}
+async function finishReader(){
+ if(cofAccess||busy||finishing||!endReached||loaded!==totalPages||!readingId||totalPages<1)return;
+ const g=readerGeneration;finishing=true;
+ $('cofPageHint').textContent='Registrando conclusão...';
+ try{const d=await postCof('/api/cof/leitura/concluir',{documento_id:cofId,leitura_id:readingId,pagina:totalPages});if(g!==readerGeneration)return;apply(d)}
+ catch(e){if(g!==readerGeneration)return;$('cofPageHint').textContent=e.message;$('cofRetry').hidden=false}
+ finally{if(g===readerGeneration)finishing=false}
+}
+function checkScroll(){
+ if(cofAccess||$('cofReader').hidden||!totalPages)return;
+ const box=$('cofPageScroll'),max=Math.max(0,box.scrollHeight-box.clientHeight);
+ const atEnd=max>0&&box.scrollTop>=max-5;
+ $('cofProgress').value=Math.min(100,Math.max(0,max?Math.round(box.scrollTop/max*100):0));
+ if(atEnd&&loaded===totalPages&&!busy){endReached=true;finishReader()}
+}
+async function renderPages(g){
+ clearPages();loaded=0;endReached=false;
+ const box=$('cofPageScroll');box.scrollTop=0;
+ $('cofPageLabel').textContent='Circular de Oferta de Franquia';
+ $('cofPageCount').textContent=totalPages+' páginas';
+ $('cofProgress').value=0;
+ $('cofRetry').hidden=true;$('cofPageHint').textContent='Carregando documento...';
+ const slots=[];
+ for(let p=1;p<=totalPages;p++){const wrapper=document.createElement('div');wrapper.className='cof-page';const label=document.createElement('span');label.className='cof-page-number';label.textContent='Página '+p+' de '+totalPages;const img=document.createElement('img');img.alt='Página '+p+' do COF';img.className='cof-page-placeholder';wrapper.append(label,img);$('cofPages').append(wrapper);slots.push(img)}
+ let next=1,failed=false;
+ async function worker(){
+  while(next<=totalPages&&!failed&&g===readerGeneration){const p=next++;try{
+   const blob=await postCof('/api/cof/leitura/pagina',{documento_id:cofId,leitura_id:readingId,pagina:p},true);
+   if(g!==readerGeneration)return;
+   const url=URL.createObjectURL(blob);urls.push(url);const img=slots[p-1];
+   await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=()=>reject(Error('Falha ao exibir página '+p));img.src=url});
+   if(g!==readerGeneration)return;img.classList.remove('cof-page-placeholder');loaded++;
+   $('cofPageHint').textContent=loaded===totalPages?'Role até o final do documento.':'Carregando '+loaded+' de '+totalPages+' páginas...';
+  }catch(e){if(g!==readerGeneration)return;failed=true;$('cofPageHint').textContent=e.message;$('cofRetry').hidden=false}}
+ }
+ await Promise.all([worker(),worker(),worker()]);if(g!==readerGeneration)return;busy=false;
+ if(!failed&&loaded===totalPages){$('cofPageHint').textContent='Role até o final do documento para liberar a confirmação.';checkScroll()}
 }
 async function startReader(){
- if(!cofId||busy)return;
- busy=true;$('cofView').disabled=true;$('cofRefresh').disabled=true;$('cofStatus').textContent='Preparando leitor...';
- try{
-  const d=await postCof('/api/cof/leitura/iniciar',{documento_id:cofId,leitura_id:readingId||saved()});
-  $('cofReader').hidden=false;$('cofStatus').textContent='Leia as páginas na ordem apresentada.';busy=false;apply(d);
-  if(!cofAccess)await loadPage();
- }catch(e){busy=false;$('cofStatus').textContent=e.message;syncSubmit()}finally{$('cofView').disabled=false;$('cofRefresh').disabled=false}
+ if(!cofId||busy||finishing)return;
+ if(cofAccess){$('cofReader').hidden=false;return}
+ const g=++readerGeneration;busy=true;$('cofView').disabled=true;$('cofRetry').hidden=true;
+ $('cofReader').hidden=false;$('cofPageHint').textContent='Preparando documento...';
+ try{const d=await postCof('/api/cof/leitura/iniciar',{documento_id:cofId,leitura_id:readingId||saved()});if(g!==readerGeneration)return;apply(d);if(cofAccess){busy=false;return}await renderPages(g)}
+ catch(e){if(g!==readerGeneration)return;busy=false;$('cofPageHint').textContent=e.message;$('cofRetry').hidden=false;if(e.status===409){readingId=null;remember()}}
+ finally{if(g===readerGeneration)$('cofView').disabled=false}
 }
-$('cofNext').addEventListener('click',async()=>{
- if(busy||!loaded||!bottom||seconds>0||cofAccess)return;
- busy=true;syncReader();
- try{
-  const d=await postCof('/api/cof/leitura/avancar',requestPage());
-  busy=false;apply(d);
-  if(!cofAccess)await loadPage();
- }catch(e){busy=false;syncReader();$('cofPageHint').textContent=e.message;if(e.status===409)await startReader()}
-});
-$('cofPageScroll').addEventListener('scroll',checkBottom);window.addEventListener('resize',checkBottom);
-$('cofRetry').addEventListener('click',()=>{if(!busy)loadPage()});$('cofView').addEventListener('click',startReader);
+$('cofPageScroll').addEventListener('scroll',checkScroll);window.addEventListener('resize',checkScroll);
+$('cofRetry').addEventListener('click',()=>{if(loaded===totalPages&&endReached&&!busy)finishReader();else startReader()});$('cofView').addEventListener('click',startReader);
 async function refreshCof(){
- if(busy)return;
+ if(busy||finishing)return;
  try{
   const r=await fetch('/api/cof/status',{cache:'no-store'});if(!r.ok)throw Error('Não foi possível consultar o COF.');
   const d=await r.json();
@@ -132,8 +135,8 @@ async function refreshCof(){
   if(cofId!==d.id){resetReader();cofId=d.id;}
   $('cofDownload').href='/api/cof/documento?baixar=true&versao_id='+encodeURIComponent(cofId);
   $('cofView').hidden=false;$('cofDownload').hidden=false;
-  $('cofView').textContent=saved()?'Continuar leitura do COF':'Iniciar leitura do COF';
-  $('cofStatus').textContent='Versão '+d.versao+' • Leitura integral obrigatória.';
+  $('cofView').textContent='Ler COF';
+  $('cofStatus').textContent='Versão '+d.versao+' • Role até o final do documento.';
   syncSubmit();
  }catch(e){resetReader();$('cofStatus').textContent=e.message;}
 }
@@ -146,7 +149,7 @@ form.addEventListener('submit',async ev=>{
  const uf=ufs()[0];if(!uf){fail('Selecione um estado de atuação.',document.querySelector('input[name="uf"]'));return}
  if(!selectCities.size){fail('Selecione pelo menos uma cidade em PA, AP ou TO.',$('citySearch'));return}
  const fleet=vehicles();if(Object.values(fleet).some(v=>!Number.isInteger(v)||v<0||v>999)||!Object.values(fleet).some(v=>v>0)){fail('Informe pelo menos um veículo disponível, com quantidade válida.',$('vhr'));return}
- if(!cofId||!cofAccess||!$('cofConfirm').checked){fail('Leia o COF da J&T e confirme a ciência do documento.',$('cofRefresh'));return;}
+ if(!cofId||!cofAccess||!$('cofConfirm').checked){fail('Role até o final do COF e confirme a ciência do documento.',$('cofRefresh'));return;}
  const data=new FormData(form);data.delete('uf');data.set('cof_ciencia','sim');data.set('cof_documento_id',cofId);data.set('cof_leitura_id',readingId);data.set('cidades',JSON.stringify([...selectCities.values()]));data.set('veiculos',JSON.stringify(fleet));data.set('consentimento',$('consent').checked?'sim':'nao');data.set('site','');
  submitting=true;syncSubmit();$('submitBtn').textContent='Enviando cadastro...';
  try{const r=await fetch('/api/candidaturas',{method:'POST',body:data});const result=await r.json().catch(()=>null);if(!r.ok||!result?.protocolo){const detail=result?.detail;throw Error(typeof detail==='string'?detail:Array.isArray(detail)?detail.map(x=>x.msg).join('; '):'Não foi possível confirmar a gravação do cadastro (HTTP '+r.status+'). Tente novamente.');}$('protocol').textContent=result.protocolo;readingId=null;remember();form.hidden=true;$('successPanel').hidden=false;$('successPanel').scrollIntoView({behavior:'smooth'});

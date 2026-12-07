@@ -141,6 +141,8 @@ def _create_schema(db):
             concluida_em TIMESTAMPTZ,
             utilizada_em TIMESTAMPTZ
         )""")
+        cur.execute("""ALTER TABLE portal_talentos.cof_leituras
+            ADD COLUMN IF NOT EXISTS paginas_disponibilizadas INTEGER[] NOT NULL DEFAULT '{}'""")
 
 
 def admin(credentials: HTTPBasicCredentials | None = Depends(security)):
@@ -263,7 +265,6 @@ def municipalities(uf: str):
 
 
 
-COF_MIN_SECONDS = 15
 _pdf_lock = Lock()
 
 
@@ -326,8 +327,7 @@ def read_session(cur, document_id, reading_id):
 
 def read_payload(rid, row):
     return {"leitura_id": str(rid), "total_paginas": row[0], "paginas_lidas": row[1],
-            "concluida": row[0] == row[1] and row[4] is not None,
-            "tempo_minimo": COF_MIN_SECONDS}
+            "concluida": row[0] == row[1] and row[4] is not None}
 
 
 @app.post("/api/cof/leitura/iniciar")
@@ -364,36 +364,40 @@ def cof_page(payload: CofPage):
         with db.cursor() as cur:
             require_active(cur, payload.documento_id)
             row = read_session(cur, payload.documento_id, payload.leitura_id)
-            if not row or payload.pagina != row[1]+1 or payload.pagina > row[0]:
-                raise HTTPException(409, "Sessão inválida ou página fora da ordem.")
+            if not row or not 1 <= payload.pagina <= row[0]:
+                raise HTTPException(409, "Sessão inválida ou página fora do documento.")
             cur.execute("SELECT conteudo FROM portal_talentos.cof_documentos WHERE id=%s", (payload.documento_id,))
             try:
                 image = pdf_image(bytes(cur.fetchone()[0]), payload.pagina)
             except Exception as exc:
                 raise HTTPException(503, "Não foi possível carregar a página.") from exc
             cur.execute("""UPDATE portal_talentos.cof_leituras
-                           SET pagina_aberta_em=COALESCE(pagina_aberta_em,clock_timestamp()) WHERE id=%s""",
-                        (payload.leitura_id,))
+                           SET paginas_disponibilizadas=CASE WHEN %s=ANY(paginas_disponibilizadas)
+                               THEN paginas_disponibilizadas ELSE array_append(paginas_disponibilizadas,%s) END,
+                               pagina_aberta_em=COALESCE(pagina_aberta_em,clock_timestamp()) WHERE id=%s""",
+                        (payload.pagina,payload.pagina,payload.leitura_id))
         db.commit()
     return Response(image, media_type="image/jpeg")
 
 
-@app.post("/api/cof/leitura/avancar")
-def cof_advance(payload: CofPage):
+@app.post("/api/cof/leitura/concluir")
+def cof_finish(payload: CofPage):
     with conn() as db:
         ensure_schema(db)
         with db.cursor() as cur:
             require_active(cur, payload.documento_id)
             row = read_session(cur, payload.documento_id, payload.leitura_id)
-            if not row or payload.pagina != row[1]+1 or payload.pagina > row[0] or row[3] is None:
-                raise HTTPException(409, "Abra a próxima página antes de avançar.")
-            cur.execute("SELECT EXTRACT(EPOCH FROM (clock_timestamp() - %s))", (row[3],))
-            if float(cur.fetchone()[0]) < COF_MIN_SECONDS:
-                raise HTTPException(422, "Tempo mínimo de leitura da página ainda não atingido.")
-            cur.execute("""UPDATE portal_talentos.cof_leituras SET paginas_lidas=paginas_lidas+1,
-                           pagina_aberta_em=NULL,
-                           concluida_em=CASE WHEN paginas_lidas+1=total_paginas THEN clock_timestamp() ELSE NULL END
-                           WHERE id=%s
+            if not row or payload.pagina != row[0]:
+                raise HTTPException(409, "Sessão inválida ou documento não concluído.")
+            if row[4] is not None and row[1] == row[0]:
+                return read_payload(payload.leitura_id, row)
+            cur.execute("""SELECT paginas_disponibilizadas FROM portal_talentos.cof_leituras
+                           WHERE id=%s""", (payload.leitura_id,))
+            provided = cur.fetchone()[0]
+            if set(provided) != set(range(1, row[0]+1)):
+                raise HTTPException(422, "Aguarde todas as páginas do COF carregarem e role até o final.")
+            cur.execute("""UPDATE portal_talentos.cof_leituras SET paginas_lidas=total_paginas,
+                           concluida_em=clock_timestamp() WHERE id=%s
                            RETURNING total_paginas,paginas_lidas,iniciada_em,pagina_aberta_em,concluida_em""",
                         (payload.leitura_id,))
             row = cur.fetchone()
