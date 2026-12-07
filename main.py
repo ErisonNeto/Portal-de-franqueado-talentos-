@@ -195,7 +195,12 @@ def assets(asset: str):
 
 @app.get("/health")
 def health():
-    return {"status": "online", "banco_configurado": bool(DB_URL)}
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+    return {"status": "online", "banco_configurado": True, "banco_conectado": True}
 
 
 @lru_cache(maxsize=3)
@@ -358,3 +363,106 @@ def export_csv(_: bool = Depends(admin)):
     data = "\ufeff" + buffer.getvalue()
     return Response(data, media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="franqueados_jt.csv"'})
+
+
+@app.get("/api/admin/exportar.xlsx")
+def export_excel(status: str = "", uf: str = "", busca: str = "", _: bool = Depends(admin)):
+    """Export all matching registrations; never expose raw KOF bytes in the workbook."""
+    from datetime import timezone, timedelta
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+    if (status and status not in STATUS) or (uf and uf not in UF_VALIDAS):
+        raise HTTPException(422, "Filtro inválido.")
+    where, params = ["1=1"], []
+    if status:
+        where.append("status = %s")
+        params.append(status)
+    if uf:
+        where.append("cidades @> %s")
+        params.append(Jsonb([{"uf": uf}]))
+    if busca.strip():
+        where.append("(nome ILIKE %s OR email ILIKE %s OR EXISTS (SELECT 1 FROM "
+                     "jsonb_array_elements(cidades) AS c WHERE c->>'nome' ILIKE %s))")
+        params.extend(["%" + busca.strip()[:80] + "%"] * 3)
+
+    capital_labels = {"ate_50": "Até R$ 50 mil", "50_100": "R$ 50 mil a R$ 100 mil",
+                      "100_200": "R$ 100 mil a R$ 200 mil", "200_500": "R$ 200 mil a R$ 500 mil",
+                      "acima_500": "Acima de R$ 500 mil"}
+    status_labels = {"novo": "Novo", "em_analise": "Em análise", "contatado": "Contatado",
+                     "aprovado": "Aprovado", "nao_aprovado": "Não aprovado"}
+    local_tz = timezone(timedelta(hours=-3))
+
+    wb = Workbook(write_only=True)
+    wb.properties.title = "Portal de Talentos — J&T Express"
+    wb.properties.creator = "J&T Express | Gestão de Talentos"
+    ws = wb.create_sheet("Cadastros")
+    cities_ws = wb.create_sheet("Cidades de atuação")
+
+    def setup(sheet, headers, widths):
+        sheet.freeze_panes = "A2"
+        for i, width in enumerate(widths, 1):
+            sheet.column_dimensions[get_column_letter(i)].width = width
+        cells = []
+        for title in headers:
+            cell = WriteOnlyCell(sheet, value=title)
+            cell.fill = PatternFill("solid", fgColor="D71920")
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            cells.append(cell)
+        sheet.row_dimensions[1].height = 30
+        sheet.append(cells)
+
+    def write_row(sheet, values):
+        cells = []
+        for value in values:
+            if isinstance(value, str):
+                # Force text cells, including inputs that look like Excel formulas.
+                cell = WriteOnlyCell(sheet, value=ILLEGAL_CHARACTERS_RE.sub("", value))
+                cell.data_type = "s"
+            else:
+                cell = WriteOnlyCell(sheet, value=value)
+                if hasattr(value, "strftime"):
+                    cell.number_format = "dd/mm/yyyy hh:mm"
+            cells.append(cell)
+        sheet.append(cells)
+
+    headings = ["Protocolo", "Data de cadastro (BRT)", "Nome", "E-mail", "Telefone / WhatsApp",
+                "Empresa / Razão social", "Estados", "Cidades de atuação", "Capital de giro",
+                "HR", "Caminhão 3/4", "Fiorino", "Total de veículos", "Status",
+                "Nome do KOF", "Observações", "Consentimento (BRT)"]
+    city_headers = ["Protocolo", "Nome", "UF", "Município", "Código IBGE"]
+    setup(ws, headings, [39, 23, 31, 36, 24, 33, 15, 65, 31, 10, 15, 12, 18, 19, 38, 60, 23])
+    setup(cities_ws, city_headers, [39, 34, 9, 35, 17])
+    count = city_count = 0
+    with conn() as db:
+        ensure_schema(db)
+        # Server-side cursor bounds memory and exports every matching record.
+        with db.cursor(name="talentos_exportacao") as cur:
+            cur.itersize = 500
+            cur.execute("""SELECT id, criado_em, nome, email, telefone, empresa, cidades,
+                                  capital_faixa, veiculos, status, kof_nome, observacoes, consentimento_em
+                           FROM portal_talentos.candidatos""" + " WHERE " + " AND ".join(where)
+                        + " ORDER BY criado_em DESC, id", params)
+            for pid, d, n, e, t, emp, cities, cap, v, st, kof, obs, consent in cur:
+                hr, truck, fiorino = (int(v.get(k, 0)) for k in ("HR", "3/4", "FIORINO"))
+                count += 1
+                write_row(ws, [str(pid), d.astimezone(local_tz).replace(tzinfo=None), n, e, t, emp or "",
+                               ", ".join(sorted({c["uf"] for c in cities})),
+                               ", ".join(c["nome"]+"/"+c["uf"] for c in cities),
+                               capital_labels.get(cap, cap), hr, truck, fiorino, hr + truck + fiorino,
+                               status_labels.get(st, st), kof, obs or "",
+                               consent.astimezone(local_tz).replace(tzinfo=None)])
+                for city in cities:
+                    city_count += 1
+                    write_row(cities_ws, [str(pid), n, city["uf"], city["nome"], str(city["id"])])
+    ws.auto_filter.ref = "A1:Q" + str(count + 1)
+    cities_ws.auto_filter.ref = "A1:E" + str(city_count + 1)
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return Response(buffer.getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="franqueados_jt.xlsx"'})

@@ -38,3 +38,8 @@ $('search').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault(
 $('prev').onclick=()=>{offset=Math.max(0,offset-LIMIT);load()};
 $('next').onclick=()=>{offset+=LIMIT;load()};
 load();
+
+$('exportExcel').addEventListener('click',function(){
+ const p=new URLSearchParams({uf:$('uf').value,status:$('status').value,busca:$('search').value.trim()});
+ this.href='/api/admin/exportar.xlsx?'+p.toString();
+});

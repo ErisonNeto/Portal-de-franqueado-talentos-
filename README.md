@@ -7,7 +7,7 @@ O projeto mantém a identidade dos dashboards regionais J&T: vermelho #d71920, f
 ## Funcionalidades previstas
 - Cadastro de contato, cidades/estados de atuação, faixa de capital de giro e frota (HR, 3/4 e Fiorino).
 - Upload obrigatório do KOF (PDF/DOCX/XLSX).
-- Área administrativa protegida para pesquisar candidaturas, alterar status, baixar KOF e exportar CSV.
+- Área administrativa protegida para pesquisar candidaturas, alterar status, baixar KOF e exportar Excel (.xlsx) e CSV.
 - FastAPI + PostgreSQL Render (schema isolado `portal_talentos`).
 
 ## Executar
@@ -24,3 +24,6 @@ Variáveis de ambiente: `DATABASE_URL`, `ADMIN_USER`, `ADMIN_PASSWORD`. Não gra
 Runtime Python; build `pip install -r requirements.txt`; start `uvicorn main:app --host 0.0.0.0 --port $PORT`. O serviço exige `DATABASE_URL` para receber cadastros; sem ela, retorna 503 e não finge persistência.
 
 Anexos são armazenados no próprio PostgreSQL (bytea) e podem afetar a cota de espaço. Não use o disco efêmero do Render. Para produção, adicione antimalware, autenticação corporativa, retenção LGPD e proteção anti-spam distribuída.
+
+### Exportação administrativa
+O botão **Exportar Excel** usa os filtros de estado, etapa e busca. O arquivo contém todos os cadastros correspondentes, com abas `Cadastros` e `Cidades de atuação`. O KOF permanece no PostgreSQL e é baixado separadamente pela área administrativa. O formulário público não possui exportação, e todos os endpoints administrativos exigem autenticação. O endpoint `/health` valida a conexão real ao PostgreSQL.
