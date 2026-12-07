@@ -26,6 +26,9 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parent
+COF_REPO_VERSION = "1.0"
+COF_REPO_SHA256 = "341456faa6c3de287c09efbe8c5b4450556a586a222475b07d92f6ecf080583a"
+COF_REPO_NAMES = ("COF-1.0.pdf", "COF (Circular de Oferta de Franquia)_COF - 1.0.pdf")
 DB_URL = os.getenv("DATABASE_URL", "").strip()
 ADMIN_USER = os.getenv("ADMIN_USER", "").strip()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
@@ -85,6 +88,7 @@ def ensure_schema(db):
         if _schema_ready:
             return
         _create_schema(db)
+        register_repo_cof(db)
         db.commit()
         _schema_ready = True
 
@@ -117,6 +121,7 @@ def _create_schema(db):
             sha256 CHAR(64) NOT NULL, conteudo BYTEA NOT NULL,
             publicado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(), ativo BOOLEAN NOT NULL DEFAULT FALSE
         )""")
+        cur.execute("ALTER TABLE portal_talentos.cof_documentos ADD COLUMN IF NOT EXISTS arquivo_repo VARCHAR(200)")
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_cof_ativo ON portal_talentos.cof_documentos(ativo) WHERE ativo")
         cur.execute("""ALTER TABLE portal_talentos.candidatos
             ALTER COLUMN kof_nome DROP NOT NULL,
@@ -143,6 +148,49 @@ def _create_schema(db):
         )""")
         cur.execute("""ALTER TABLE portal_talentos.cof_leituras
             ADD COLUMN IF NOT EXISTS paginas_disponibilizadas INTEGER[] NOT NULL DEFAULT '{}'""")
+
+
+@lru_cache(maxsize=1)
+def repository_cof():
+    for name in COF_REPO_NAMES:
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() == COF_REPO_SHA256 and data.startswith(b"%PDF-"):
+            return name, data
+    return None
+
+
+def register_repo_cof(db):
+    source = repository_cof()
+    with db.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(60271207)")
+        if source is None:
+            # Keep any previously published legacy PDF active until the repository file arrives.
+            cur.execute("UPDATE portal_talentos.cof_documentos SET ativo=FALSE WHERE ativo AND arquivo_repo IS NOT NULL")
+            logger.warning("COF oficial ausente no repositorio ou SHA-256 divergente.")
+            return
+        name, data = source
+        if pdf_count(data) != 32:
+            raise RuntimeError("COF 1.0: numero de paginas inesperado")
+        doc_id = uuid.uuid5(uuid.NAMESPACE_URL, "jt-cof:" + COF_REPO_SHA256)
+        cur.execute("UPDATE portal_talentos.cof_documentos SET ativo=FALSE WHERE ativo AND id<>%s", (doc_id,))
+        cur.execute("""INSERT INTO portal_talentos.cof_documentos
+                       (id,versao,nome,sha256,conteudo,arquivo_repo,ativo)
+                       VALUES (%s,%s,%s,%s,%s,%s,TRUE)
+                       ON CONFLICT (id) DO UPDATE SET ativo=TRUE,arquivo_repo=EXCLUDED.arquivo_repo""",
+                    (doc_id, COF_REPO_VERSION, name, COF_REPO_SHA256, b"", name))
+
+
+def document_bytes(row):
+    content, filename, digest = row
+    if filename is None:
+        return bytes(content)
+    source = repository_cof()
+    if source is None or digest != COF_REPO_SHA256:
+        raise HTTPException(503, "Arquivo oficial do COF indisponível.")
+    return source[1]
 
 
 def admin(credentials: HTTPBasicCredentials | None = Depends(security)):
@@ -340,9 +388,9 @@ def cof_start(payload: CofStart):
                 row = read_session(cur, payload.documento_id, payload.leitura_id)
                 if row:
                     return read_payload(payload.leitura_id, row)
-            cur.execute("SELECT conteudo FROM portal_talentos.cof_documentos WHERE id=%s", (payload.documento_id,))
+            cur.execute("SELECT conteudo, arquivo_repo, sha256 FROM portal_talentos.cof_documentos WHERE id=%s", (payload.documento_id,))
             try:
-                total = pdf_count(bytes(cur.fetchone()[0]))
+                total = pdf_count(document_bytes(cur.fetchone()))
                 if not 1 <= total <= 300:
                     raise ValueError("invalid page count")
             except Exception as exc:
@@ -366,9 +414,9 @@ def cof_page(payload: CofPage):
             row = read_session(cur, payload.documento_id, payload.leitura_id)
             if not row or not 1 <= payload.pagina <= row[0]:
                 raise HTTPException(409, "Sessão inválida ou página fora do documento.")
-            cur.execute("SELECT conteudo FROM portal_talentos.cof_documentos WHERE id=%s", (payload.documento_id,))
+            cur.execute("SELECT conteudo, arquivo_repo, sha256 FROM portal_talentos.cof_documentos WHERE id=%s", (payload.documento_id,))
             try:
-                image = pdf_image(bytes(cur.fetchone()[0]), payload.pagina)
+                image = pdf_image(document_bytes(cur.fetchone()), payload.pagina)
             except Exception as exc:
                 raise HTTPException(503, "Não foi possível carregar a página.") from exc
             cur.execute("""UPDATE portal_talentos.cof_leituras
@@ -410,12 +458,12 @@ def cof_status(request: Request):
     with conn() as db:
         ensure_schema(db)
         with db.cursor() as cur:
-            cur.execute("SELECT id, versao, nome, sha256 FROM portal_talentos.cof_documentos WHERE ativo")
+            cur.execute("SELECT id, versao, nome, sha256, arquivo_repo FROM portal_talentos.cof_documentos WHERE ativo")
             row = cur.fetchone()
     if not row:
         return {"disponivel": False, "consultado": False}
     return {"disponivel": True, "id": str(row[0]), "versao": row[1], "nome": row[2],
-            "sha256": row[3]}
+            "sha256": row[3], "origem": "GitHub" if row[4] else "PostgreSQL (legado)"}
 
 
 @app.get("/api/cof/documento")
@@ -423,46 +471,14 @@ def cof_document(request: Request, baixar: bool = False, versao_id: uuid.UUID | 
     with conn() as db:
         ensure_schema(db)
         with db.cursor() as cur:
-            cur.execute("SELECT id, conteudo FROM portal_talentos.cof_documentos WHERE ativo")
+            cur.execute("SELECT id, conteudo, arquivo_repo, sha256 FROM portal_talentos.cof_documentos WHERE ativo")
             row = cur.fetchone()
     if not row:
         raise HTTPException(503, "O COF ainda não foi disponibilizado pela J&T.")
     if versao_id is not None and row[0] != versao_id:
         raise HTTPException(409, "O COF foi atualizado. Consulte a nova versão.")
-    return Response(bytes(row[1]), media_type="application/pdf",
+    return Response(document_bytes(row[1:]), media_type="application/pdf",
                     headers={"Content-Disposition": ("attachment" if baixar else "inline") + '; filename="COF-JT-Express.pdf"'})
-
-
-@app.post("/api/admin/cof")
-def publish_cof(versao: str = Form(...), publicar: str = Form(...),
-                documento: UploadFile = File(...), _: bool = Depends(admin)):
-    versao = versao.strip()
-    if publicar != "sim" or not 1 <= len(versao) <= 60:
-        raise HTTPException(422, "Informe a versão e confirme a publicação aos candidatos.")
-    data = documento.file.read(MAX_FILE_BYTES + 1)
-    if not documento.filename or Path(documento.filename).suffix.lower() != ".pdf":
-        raise HTTPException(422, "Envie o COF original em PDF.")
-    if not data.startswith(b"%PDF-") or len(data) > MAX_FILE_BYTES or b"%%EOF" not in data[-2048:]:
-        raise HTTPException(422, "PDF inválido ou acima do limite de 8 MB.")
-    try:
-        if not 1 <= pdf_count(data) <= 300:
-            raise ValueError("invalid page count")
-    except Exception as exc:
-        raise HTTPException(422, "PDF inválido, protegido por senha ou com mais de 300 páginas.") from exc
-    name = re.sub(r"[^\w.\- ()]", "_", Path(documento.filename).name)[:190]
-    digest = hashlib.sha256(data).hexdigest()
-    doc_id = uuid.uuid4()
-    with conn() as db:
-        ensure_schema(db)
-        with db.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(60271207)")
-            cur.execute("UPDATE portal_talentos.cof_documentos SET ativo=FALSE WHERE ativo")
-            cur.execute("""INSERT INTO portal_talentos.cof_documentos
-                         (id, versao, nome, sha256, conteudo, ativo)
-                         VALUES (%s,%s,%s,%s,%s,TRUE)""",
-                        (doc_id, versao, name, digest, data))
-        db.commit()
-    return {"ok": True, "id": str(doc_id), "versao": versao, "sha256": digest}
 
 
 @app.post("/api/candidaturas", status_code=201)

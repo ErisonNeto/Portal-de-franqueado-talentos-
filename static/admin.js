@@ -45,11 +45,6 @@ $('exportExcel').addEventListener('click',function(){
 });
 
 async function loadCofAdmin(){
- try{const r=await fetch('/api/cof/status',{cache:'no-store'});if(!r.ok)throw Error('Não foi possível consultar o COF.');const d=await r.json();$('cofAdminStatus').textContent=d.disponivel?'Versão vigente: '+d.versao+' • '+d.nome:'Nenhum COF publicado. Os novos cadastros estão bloqueados.';}catch(e){$('cofAdminStatus').textContent=e.message;}
+ try{const r=await fetch('/api/cof/status',{cache:'no-store'});if(!r.ok)throw Error('Não foi possível consultar o COF.');const d=await r.json();$('cofAdminStatus').textContent=d.disponivel?'Versão vigente: '+d.versao+' • '+d.nome+' • '+d.origem:'Nenhum COF publicado. Os novos cadastros estão bloqueados.';}catch(e){$('cofAdminStatus').textContent=e.message;}
 }
-$('cofAdminForm').addEventListener('submit',async e=>{
- e.preventDefault();const f=e.currentTarget;const d=new FormData(f);const button=$('cofPublish');const msg=$('cofAdminMessage');button.disabled=true;msg.textContent='Publicando documento...';
- try{const r=await fetch('/api/admin/cof',{method:'POST',body:d});const out=await r.json();if(!r.ok)throw Error(typeof out.detail==='string'?out.detail:'Não foi possível publicar o COF.');msg.textContent='COF versão '+out.versao+' publicado. SHA-256: '+out.sha256;f.reset();await loadCofAdmin();}
- catch(err){msg.textContent=err.message;}finally{button.disabled=false;}
-});
 loadCofAdmin();

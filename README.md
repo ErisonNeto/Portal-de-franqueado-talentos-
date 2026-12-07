@@ -6,8 +6,8 @@ O projeto mantém a identidade dos dashboards regionais J&T: vermelho #d71920, f
 
 ## Funcionalidades previstas
 - Cadastro de contato, cidades/estados de atuação, faixa de capital de giro e frota (HR, 3/4 e Fiorino).
-- Consulta obrigatória do COF oficial publicado pelo administrador, download em PDF e registro de ciência.
-- Área administrativa protegida para pesquisar candidaturas, alterar status, publicar COF e exportar Excel (.xlsx) e CSV.
+- Consulta obrigatória do COF oficial versionado no GitHub, download em PDF e registro de ciência.
+- Área administrativa protegida para pesquisar candidaturas, alterar status e exportar Excel (.xlsx) e CSV.
 - FastAPI + PostgreSQL Render (schema isolado `portal_talentos`).
 
 ## Executar
@@ -34,7 +34,7 @@ Cada cadastro permite múltiplos municípios de PA, AP e TO. O formulário exibe
 A nomenclatura pública é COF (Circular de Oferta de Franquia). Os campos internos legados `kof_*` permanecem para preservar a compatibilidade com os anexos já armazenados, sem migração destrutiva.
 
 ## COF oficial
-O administrador publica o PDF aprovado pelo painel /admin; o arquivo não integra o repositório público. O banco mantém a versão vigente e histórico em portal_talentos.cof_documentos. Novos cadastros não exigem upload e são bloqueados até o acesso ao documento vigente e declaração de ciência. A declaração é autodeclarada, não prova leitura integral nem assinatura de contrato.
+O PDF oficial 1.0 deve ser adicionado à raiz do GitHub como `COF-1.0.pdf` (também aceita o nome original). Na inicialização o portal verifica o SHA-256 e as 32 páginas, registra apenas metadados no PostgreSQL e serve o PDF a partir do arquivo do deploy. Cadastros, sessões de leitura e confirmações continuam no PostgreSQL. Documentos históricos não são apagados. Este repositório é público; publique apenas documentos aprovados para divulgação. Novos cadastros não exigem upload e são bloqueados até o acesso ao documento vigente e declaração de ciência. A declaração é autodeclarada, não prova leitura integral nem assinatura de contrato.
 
 ### Leitura integral do COF
 O leitor apresenta todas as páginas em rolagem contínua, sem cronômetro e sem avanço manual. Ao chegar ao fim com todas as páginas carregadas, o portal registra a conclusão e libera a declaração de ciência. O servidor valida a versão, a sessão e a disponibilização de todas as páginas. Cada cadastro consome uma sessão concluída uma única vez. Baixar o PDF não libera o envio. A rolagem é aferida pelo navegador e não comprova leitura efetiva.
