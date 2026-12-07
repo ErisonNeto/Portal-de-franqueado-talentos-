@@ -1,0 +1,360 @@
+"""J&T Express | Portal de Talentos para Franqueados."""
+from __future__ import annotations
+
+import csv
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import time
+import uuid
+import zipfile
+from collections import defaultdict, deque
+from functools import lru_cache
+from pathlib import Path
+from threading import Lock
+from urllib.request import Request as URLRequest, urlopen
+
+import psycopg
+from psycopg.types.json import Jsonb
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel
+
+ROOT = Path(__file__).resolve().parent
+DB_URL = os.getenv("DATABASE_URL", "").strip()
+ADMIN_USER = os.getenv("ADMIN_USER", "").strip()
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
+MAX_FILE_BYTES = 8 * 1024 * 1024
+CAPITAL = {"ate_50", "50_100", "100_200", "200_500", "acima_500"}
+UF_VALIDAS = {"PA": "15", "AP": "16", "TO": "17"}
+VEHICLES = {"HR", "3/4", "FIORINO"}
+STATUS = {"novo", "em_analise", "contatado", "aprovado", "nao_aprovado"}
+security = HTTPBasic(auto_error=False)
+app = FastAPI(title="Portal de Talentos de Franqueados | J&T", docs_url=None, redoc_url=None)
+rate = defaultdict(deque)
+_schema_lock = Lock()
+_schema_ready = False
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    if request.method == "POST":
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > MAX_FILE_BYTES + 500_000:
+            return JSONResponse({"detail": "Solicitação acima do tamanho permitido."}, status_code=413)
+        origin = request.headers.get("origin")
+        if origin:
+            from urllib.parse import urlsplit
+            try:
+                if urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower():
+                    return JSONResponse({"detail": "Origem não permitida."}, status_code=403)
+            except ValueError:
+                return JSONResponse({"detail": "Origem inválida."}, status_code=403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    )
+    return response
+
+
+def conn():
+    if not DB_URL:
+        raise HTTPException(status_code=503, detail="Banco de dados não configurado no Render.")
+    try:
+        return psycopg.connect(DB_URL, connect_timeout=8)
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=503, detail="Banco de dados indisponível temporariamente.") from exc
+
+
+def ensure_schema(db):
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        _create_schema(db)
+        db.commit()
+        _schema_ready = True
+
+
+def _create_schema(db):
+    with db.cursor() as cur:
+        cur.execute("CREATE SCHEMA IF NOT EXISTS portal_talentos")
+        cur.execute("""CREATE TABLE IF NOT EXISTS portal_talentos.candidatos (
+            id UUID PRIMARY KEY,
+            criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            nome VARCHAR(160) NOT NULL,
+            email VARCHAR(200) NOT NULL,
+            telefone VARCHAR(30) NOT NULL,
+            empresa VARCHAR(160),
+            cidades JSONB NOT NULL,
+            capital_faixa VARCHAR(25) NOT NULL,
+            veiculos JSONB NOT NULL,
+            observacoes TEXT,
+            consentimento_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            status VARCHAR(20) NOT NULL DEFAULT 'novo',
+            kof_nome VARCHAR(200) NOT NULL,
+            kof_mime VARCHAR(100) NOT NULL,
+            kof_sha256 CHAR(64) NOT NULL,
+            kof_conteudo BYTEA NOT NULL
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_talentos_criado ON portal_talentos.candidatos(criado_em DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_talentos_status ON portal_talentos.candidatos(status)")
+
+
+def admin(credentials: HTTPBasicCredentials | None = Depends(security)):
+    if not ADMIN_USER or not ADMIN_PASSWORD:
+        raise HTTPException(status_code=503, detail="Acesso administrativo não configurado.")
+    if not credentials or not (
+        hmac.compare_digest(credentials.username.encode(), ADMIN_USER.encode())
+        and hmac.compare_digest(credentials.password.encode(), ADMIN_PASSWORD.encode())
+    ):
+        raise HTTPException(401, "Autenticação necessária",
+                            headers={"WWW-Authenticate": 'Basic realm="Administracao J&T"'})
+    return True
+
+
+def check_file(name: str, data: bytes) -> str:
+    extension = Path(name).suffix.lower()
+    if not data or len(data) > MAX_FILE_BYTES or extension not in {".pdf", ".docx", ".xlsx"}:
+        raise HTTPException(422, "KOF obrigatório: PDF, DOCX ou XLSX de até 8 MB.")
+    if extension == ".pdf":
+        if not data.startswith(b"%PDF-"):
+            raise HTTPException(422, "O conteúdo não corresponde a um PDF válido.")
+        return "application/pdf"
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            expected = "word/document.xml" if extension == ".docx" else "xl/workbook.xml"
+            names = archive.namelist()
+            if expected not in names or any("vbaProject.bin" in x for x in names):
+                raise ValueError("Estrutura inválida")
+            if len(names) > 1200 or sum(info.file_size for info in archive.infolist()) > 40 * 1024 * 1024:
+                raise ValueError("Arquivo expandido excessivo")
+    except (ValueError, zipfile.BadZipFile, OSError) as exc:
+        raise HTTPException(422, "O arquivo KOF não é um DOCX/XLSX válido.") from exc
+    return ("application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            if extension == ".docx" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+def check_cities(raw: str):
+    try:
+        selected = json.loads(raw)
+    except (ValueError, TypeError):
+        raise HTTPException(422, "Selecione pelo menos uma cidade válida.")
+    if not isinstance(selected, list) or not (1 <= len(selected) <= 120):
+        raise HTTPException(422, "Selecione entre 1 e 120 cidades.")
+    unique = set()
+    result = []
+    for c in selected:
+        if not isinstance(c, dict):
+            raise HTTPException(422, "Cidade inválida.")
+        uf, cod, name = c.get("uf"), str(c.get("id", "")), c.get("nome")
+        if (uf not in UF_VALIDAS or not re.fullmatch(r"\d{7}", cod)
+                or not cod.startswith(UF_VALIDAS[uf]) or not isinstance(name, str)
+                or not (2 <= len(name.strip()) <= 90)):
+            raise HTTPException(422, "Município inválido para o estado informado.")
+        if cod not in unique:
+            unique.add(cod)
+            result.append({"uf": uf, "id": cod, "nome": name.strip()})
+    return result
+
+
+def check_vehicles(raw: str):
+    try:
+        v = json.loads(raw)
+    except (ValueError, TypeError):
+        raise HTTPException(422, "Informe os veículos disponíveis.")
+    if not isinstance(v, dict) or set(v) != VEHICLES:
+        raise HTTPException(422, "Tipos de veículo inválidos.")
+    if any(type(v[t]) is not int or not (0 <= v[t] <= 999) for t in VEHICLES) or not any(v.values()):
+        raise HTTPException(422, "Informe ao menos um veículo e quantidades válidas.")
+    return v
+
+
+@app.get("/")
+def index():
+    return FileResponse(ROOT / "static" / "index.html", media_type="text/html")
+
+
+@app.get("/static/{asset}")
+def assets(asset: str):
+    if asset not in {"portal.css", "portal.js", "admin.js"}:
+        raise HTTPException(404)
+    return FileResponse(ROOT / "static" / asset)
+
+
+@app.get("/health")
+def health():
+    return {"status": "online", "banco_configurado": bool(DB_URL)}
+
+
+@lru_cache(maxsize=3)
+def ibge_municipios(uf: str):
+    url = "https://servicodados.ibge.gov.br/api/v1/localidades/estados/" + UF_VALIDAS[uf] + "/municipios"
+    with urlopen(URLRequest(url, headers={"User-Agent": "JT-Portal-Talentos/1.0", "Accept": "application/json"}), timeout=9) as r:
+        items = json.loads(r.read(2_000_000))
+    return sorted([{"id": str(item["id"]), "nome": item["nome"], "uf": uf} for item in items],
+                  key=lambda x: x["nome"])
+
+
+@app.get("/api/municipios/{uf}")
+def municipalities(uf: str):
+    if uf not in UF_VALIDAS:
+        raise HTTPException(404)
+    try:
+        return ibge_municipios(uf)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(503, "Não foi possível consultar o IBGE agora. Tente novamente.") from exc
+
+
+@app.post("/api/candidaturas", status_code=201)
+async def save(request: Request, nome: str = Form(...), email: str = Form(...),
+               telefone: str = Form(...), empresa: str = Form(""), cidades: str = Form(...),
+               capital: str = Form(...), veiculos: str = Form(...),
+               observacoes: str = Form(""), consentimento: str = Form(...),
+               site: str = Form(""), kof: UploadFile = File(...)):
+    if site.strip():
+        raise HTTPException(422, "Cadastro inválido.")
+    now = time.monotonic()
+    ip = request.client.host if request.client else "unknown"
+    window = rate[ip]
+    while window and now - window[0] > 3600:
+        window.popleft()
+    if len(window) >= 8:
+        raise HTTPException(429, "Limite temporário de cadastros atingido. Tente mais tarde.")
+    nome, email, telefone, empresa, observacoes = (
+        s.strip() for s in (nome, email, telefone, empresa, observacoes))
+    if (not (3 <= len(nome) <= 160)
+            or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 200):
+        raise HTTPException(422, "Preencha nome e e-mail válidos.")
+    if not (10 <= len(re.sub(r"\D", "", telefone)) <= 13) or len(telefone) > 30:
+        raise HTTPException(422, "Informe um telefone válido com DDD.")
+    if len(empresa) > 160 or len(observacoes) > 2000:
+        raise HTTPException(422, "Texto acima do limite permitido.")
+    if capital not in CAPITAL or consentimento != "sim":
+        raise HTTPException(422, "Selecione a faixa de capital de giro e aceite o tratamento dos dados.")
+    municipios = check_cities(cidades)
+    frota = check_vehicles(veiculos)
+    data = await kof.read(MAX_FILE_BYTES + 1)
+    mime = check_file(kof.filename or "", data)
+    safe_name = re.sub(r"[^\w.\- ]", "_", Path(kof.filename or "").name)[:190]
+    identifier = uuid.uuid4()
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute("""INSERT INTO portal_talentos.candidatos
+                (id, nome, email, telefone, empresa, cidades, capital_faixa, veiculos,
+                 observacoes, kof_nome, kof_mime, kof_sha256, kof_conteudo)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (identifier, nome, email.lower(), telefone, empresa, Jsonb(municipios), capital,
+                 Jsonb(frota), observacoes, safe_name, mime, hashlib.sha256(data).hexdigest(), data))
+        db.commit()
+    window.append(now)
+    return {"protocolo": str(identifier), "mensagem": "Cadastro recebido com sucesso."}
+
+
+@app.get("/admin")
+def admin_page(_: bool = Depends(admin)):
+    return FileResponse(ROOT / "static" / "admin.html", media_type="text/html")
+
+
+@app.get("/api/admin/candidaturas")
+def list_candidates(status: str = "", uf: str = "", busca: str = "", limit: int = 100,
+                    offset: int = 0, _: bool = Depends(admin)):
+    if (status and status not in STATUS) or (uf and uf not in UF_VALIDAS):
+        raise HTTPException(422, "Filtro inválido")
+    limit, offset = max(1, min(limit, 200)), max(0, min(offset, 100000))
+    where, params = ["1=1"], []
+    if status:
+        where.append("status = %s")
+        params.append(status)
+    if uf:
+        where.append("cidades @> %s")
+        params.append(Jsonb([{"uf": uf}]))
+    if busca.strip():
+        where.append("(nome ILIKE %s OR email ILIKE %s OR EXISTS (SELECT 1 FROM "
+                     "jsonb_array_elements(cidades) AS c WHERE c->>'nome' ILIKE %s))")
+        params.extend(["%" + busca.strip()[:80] + "%"] * 3)
+    query = " WHERE " + " AND ".join(where)
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute("SELECT count(*) FROM portal_talentos.candidatos" + query, params)
+            total = cur.fetchone()[0]
+            cur.execute("""SELECT id, criado_em, nome, email, telefone, empresa, cidades,
+                                  capital_faixa, veiculos, observacoes, status, kof_nome
+                           FROM portal_talentos.candidatos""" + query
+                        + " ORDER BY criado_em DESC LIMIT %s OFFSET %s", params + [limit, offset])
+            result = [dict(zip(["id", "criado_em", "nome", "email", "telefone", "empresa", "cidades",
+                                "capital", "veiculos", "observacoes", "status", "kof_nome"], row))
+                      for row in cur.fetchall()]
+    return {"total": total, "registros": result}
+
+
+class StatusPayload(BaseModel):
+    status: str
+
+
+@app.post("/api/admin/candidaturas/{candidate_id}/status")
+def update_status(candidate_id: uuid.UUID, payload: StatusPayload, _: bool = Depends(admin)):
+    if payload.status not in STATUS:
+        raise HTTPException(422, "Status inválido")
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute("UPDATE portal_talentos.candidatos SET status=%s WHERE id=%s RETURNING id",
+                        (payload.status, candidate_id))
+            exists = cur.fetchone()
+        db.commit()
+    if not exists:
+        raise HTTPException(404, "Cadastro não encontrado")
+    return {"ok": True}
+
+
+@app.get("/api/admin/candidaturas/{candidate_id}/kof")
+def download(candidate_id: uuid.UUID, _: bool = Depends(admin)):
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute("SELECT kof_nome, kof_conteudo FROM portal_talentos.candidatos WHERE id=%s", (candidate_id,))
+            row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Documento não encontrado.")
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", row[0]) or "KOF.pdf"
+    return Response(bytes(row[1]), media_type="application/octet-stream",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/admin/exportar.csv")
+def export_csv(_: bool = Depends(admin)):
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, delimiter=";")
+    writer.writerow(["Data", "Nome", "E-mail", "Telefone", "Empresa", "Cidades",
+                     "Capital de giro", "HR", "3/4", "Fiorino", "Status", "KOF", "Observações"])
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute("""SELECT criado_em, nome, email, telefone, empresa, cidades, capital_faixa,
+                                  veiculos, status, kof_nome, observacoes
+                           FROM portal_talentos.candidatos ORDER BY criado_em DESC LIMIT 10000""")
+            for d, n, e, t, emp, cities, cap, v, st, kof, obs in cur:
+                def clean(x):
+                    s = str(x or "")
+                    return "'" + s if s[:1] in "=+-@\t\r" else s
+                writer.writerow([d.isoformat(), clean(n), clean(e), clean(t), clean(emp),
+                                 clean(", ".join(c["nome"]+"/"+c["uf"] for c in cities)), cap,
+                                 v.get("HR", 0), v.get("3/4", 0), v.get("FIORINO", 0),
+                                 st, clean(kof), clean(obs)])
+    data = "\ufeff" + buffer.getvalue()
+    return Response(data, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="franqueados_jt.csv"'})
