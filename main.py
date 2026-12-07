@@ -62,7 +62,7 @@ async def security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
         "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     )
     return response
@@ -127,7 +127,20 @@ def _create_schema(db):
             ADD COLUMN IF NOT EXISTS cof_versao VARCHAR(60),
             ADD COLUMN IF NOT EXISTS cof_sha256 CHAR(64),
             ADD COLUMN IF NOT EXISTS cof_acessado_em TIMESTAMPTZ,
-            ADD COLUMN IF NOT EXISTS cof_ciencia_em TIMESTAMPTZ""")
+            ADD COLUMN IF NOT EXISTS cof_ciencia_em TIMESTAMPTZ,
+            ADD COLUMN IF NOT EXISTS cof_paginas_lidas INTEGER,
+            ADD COLUMN IF NOT EXISTS cof_total_paginas INTEGER,
+            ADD COLUMN IF NOT EXISTS cof_leitura_concluida_em TIMESTAMPTZ""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS portal_talentos.cof_leituras (
+            id UUID PRIMARY KEY,
+            documento_id UUID NOT NULL REFERENCES portal_talentos.cof_documentos(id),
+            total_paginas INTEGER NOT NULL CHECK (total_paginas > 0),
+            paginas_lidas INTEGER NOT NULL DEFAULT 0 CHECK (paginas_lidas >= 0 AND paginas_lidas <= total_paginas),
+            iniciada_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            pagina_aberta_em TIMESTAMPTZ,
+            concluida_em TIMESTAMPTZ,
+            utilizada_em TIMESTAMPTZ
+        )""")
 
 
 def admin(credentials: HTTPBasicCredentials | None = Depends(security)):
@@ -250,28 +263,142 @@ def municipalities(uf: str):
 
 
 
-COF_COOKIE = "jt_cof_receipt"
-COF_TTL = 604800
+COF_MIN_SECONDS = 15
+_pdf_lock = Lock()
 
 
-def cof_signature(value: str) -> str:
-    if not ADMIN_PASSWORD:
-        raise HTTPException(503, "Confirmação do COF indisponível.")
-    return hmac.new(ADMIN_PASSWORD.encode(), ("jt-cof-v1:" + value).encode(), hashlib.sha256).hexdigest()
+def pdf_count(data):
+    import pypdfium2 as pdfium
+    with _pdf_lock:
+        doc = pdfium.PdfDocument(data)
+        try:
+            return len(doc)
+        finally:
+            doc.close()
 
 
-def cof_receipt(request: Request, document_id):
-    from datetime import datetime, timezone
-    try:
-        doc_id, stamp, signature = request.cookies.get(COF_COOKIE, "").split(".")
-        timestamp = int(stamp)
-        if doc_id != str(document_id) or not 0 <= int(time.time()) - timestamp <= COF_TTL:
-            return None
-        if not hmac.compare_digest(signature, cof_signature(doc_id + "." + stamp)):
-            return None
-        return datetime.fromtimestamp(timestamp, timezone.utc)
-    except (ValueError, OverflowError):
-        return None
+def pdf_image(data, number):
+    import pypdfium2 as pdfium
+    with _pdf_lock:
+        doc = pdfium.PdfDocument(data)
+        try:
+            page = doc[number - 1]
+            try:
+                bitmap = page.render(scale=2.0)
+                try:
+                    output = io.BytesIO()
+                    bitmap.to_pil().convert("RGB").save(output, format="JPEG", quality=90)
+                    return output.getvalue()
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
+        finally:
+            doc.close()
+
+
+class CofStart(BaseModel):
+    documento_id: uuid.UUID
+    leitura_id: uuid.UUID | None = None
+
+
+class CofPage(BaseModel):
+    documento_id: uuid.UUID
+    leitura_id: uuid.UUID
+    pagina: int
+
+
+def require_active(cur, document_id):
+    cur.execute("SELECT id FROM portal_talentos.cof_documentos WHERE ativo FOR SHARE")
+    row = cur.fetchone()
+    if not row or row[0] != document_id:
+        raise HTTPException(409, "O COF foi atualizado. Inicie a leitura da versão vigente.")
+
+
+def read_session(cur, document_id, reading_id):
+    cur.execute("""SELECT total_paginas, paginas_lidas, iniciada_em, pagina_aberta_em, concluida_em
+                   FROM portal_talentos.cof_leituras
+                   WHERE id=%s AND documento_id=%s AND utilizada_em IS NULL
+                   AND iniciada_em > NOW() - INTERVAL '7 days' FOR UPDATE""",
+                (reading_id, document_id))
+    return cur.fetchone()
+
+
+def read_payload(rid, row):
+    return {"leitura_id": str(rid), "total_paginas": row[0], "paginas_lidas": row[1],
+            "concluida": row[0] == row[1] and row[4] is not None,
+            "tempo_minimo": COF_MIN_SECONDS}
+
+
+@app.post("/api/cof/leitura/iniciar")
+def cof_start(payload: CofStart):
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            require_active(cur, payload.documento_id)
+            if payload.leitura_id:
+                row = read_session(cur, payload.documento_id, payload.leitura_id)
+                if row:
+                    return read_payload(payload.leitura_id, row)
+            cur.execute("SELECT conteudo FROM portal_talentos.cof_documentos WHERE id=%s", (payload.documento_id,))
+            try:
+                total = pdf_count(bytes(cur.fetchone()[0]))
+                if not 1 <= total <= 300:
+                    raise ValueError("invalid page count")
+            except Exception as exc:
+                raise HTTPException(503, "Não foi possível abrir o COF.") from exc
+            rid = uuid.uuid4()
+            cur.execute("""INSERT INTO portal_talentos.cof_leituras (id, documento_id, total_paginas)
+                           VALUES (%s,%s,%s)
+                           RETURNING total_paginas,paginas_lidas,iniciada_em,pagina_aberta_em,concluida_em""",
+                        (rid, payload.documento_id, total))
+            row = cur.fetchone()
+        db.commit()
+    return read_payload(rid, row)
+
+
+@app.post("/api/cof/leitura/pagina")
+def cof_page(payload: CofPage):
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            require_active(cur, payload.documento_id)
+            row = read_session(cur, payload.documento_id, payload.leitura_id)
+            if not row or payload.pagina != row[1]+1 or payload.pagina > row[0]:
+                raise HTTPException(409, "Sessão inválida ou página fora da ordem.")
+            cur.execute("SELECT conteudo FROM portal_talentos.cof_documentos WHERE id=%s", (payload.documento_id,))
+            try:
+                image = pdf_image(bytes(cur.fetchone()[0]), payload.pagina)
+            except Exception as exc:
+                raise HTTPException(503, "Não foi possível carregar a página.") from exc
+            cur.execute("""UPDATE portal_talentos.cof_leituras
+                           SET pagina_aberta_em=COALESCE(pagina_aberta_em,clock_timestamp()) WHERE id=%s""",
+                        (payload.leitura_id,))
+        db.commit()
+    return Response(image, media_type="image/jpeg")
+
+
+@app.post("/api/cof/leitura/avancar")
+def cof_advance(payload: CofPage):
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            require_active(cur, payload.documento_id)
+            row = read_session(cur, payload.documento_id, payload.leitura_id)
+            if not row or payload.pagina != row[1]+1 or payload.pagina > row[0] or row[3] is None:
+                raise HTTPException(409, "Abra a próxima página antes de avançar.")
+            cur.execute("SELECT EXTRACT(EPOCH FROM (clock_timestamp() - %s))", (row[3],))
+            if float(cur.fetchone()[0]) < COF_MIN_SECONDS:
+                raise HTTPException(422, "Tempo mínimo de leitura da página ainda não atingido.")
+            cur.execute("""UPDATE portal_talentos.cof_leituras SET paginas_lidas=paginas_lidas+1,
+                           pagina_aberta_em=NULL,
+                           concluida_em=CASE WHEN paginas_lidas+1=total_paginas THEN clock_timestamp() ELSE NULL END
+                           WHERE id=%s
+                           RETURNING total_paginas,paginas_lidas,iniciada_em,pagina_aberta_em,concluida_em""",
+                        (payload.leitura_id,))
+            row = cur.fetchone()
+        db.commit()
+    return read_payload(payload.leitura_id, row)
 
 
 @app.get("/api/cof/status")
@@ -284,7 +411,7 @@ def cof_status(request: Request):
     if not row:
         return {"disponivel": False, "consultado": False}
     return {"disponivel": True, "id": str(row[0]), "versao": row[1], "nome": row[2],
-            "sha256": row[3], "consultado": bool(cof_receipt(request, row[0]))}
+            "sha256": row[3]}
 
 
 @app.get("/api/cof/documento")
@@ -298,13 +425,8 @@ def cof_document(request: Request, baixar: bool = False, versao_id: uuid.UUID | 
         raise HTTPException(503, "O COF ainda não foi disponibilizado pela J&T.")
     if versao_id is not None and row[0] != versao_id:
         raise HTTPException(409, "O COF foi atualizado. Consulte a nova versão.")
-    value = str(row[0]) + "." + str(int(time.time()))
-    response = Response(bytes(row[1]), media_type="application/pdf",
-                        headers={"Content-Disposition": ("attachment" if baixar else "inline") + '; filename="COF-JT-Express.pdf"'})
-    response.set_cookie(COF_COOKIE, value + "." + cof_signature(value), max_age=COF_TTL,
-                        httponly=True, secure=bool(os.getenv("RENDER")) or request.url.scheme == "https",
-                        samesite="lax", path="/")
-    return response
+    return Response(bytes(row[1]), media_type="application/pdf",
+                    headers={"Content-Disposition": ("attachment" if baixar else "inline") + '; filename="COF-JT-Express.pdf"'})
 
 
 @app.post("/api/admin/cof")
@@ -318,6 +440,11 @@ def publish_cof(versao: str = Form(...), publicar: str = Form(...),
         raise HTTPException(422, "Envie o COF original em PDF.")
     if not data.startswith(b"%PDF-") or len(data) > MAX_FILE_BYTES or b"%%EOF" not in data[-2048:]:
         raise HTTPException(422, "PDF inválido ou acima do limite de 8 MB.")
+    try:
+        if not 1 <= pdf_count(data) <= 300:
+            raise ValueError("invalid page count")
+    except Exception as exc:
+        raise HTTPException(422, "PDF inválido, protegido por senha ou com mais de 300 páginas.") from exc
     name = re.sub(r"[^\w.\- ()]", "_", Path(documento.filename).name)[:190]
     digest = hashlib.sha256(data).hexdigest()
     doc_id = uuid.uuid4()
@@ -340,7 +467,7 @@ def save(request: Request, nome: str = Form(...), email: str = Form(...),
                capital: str = Form(...), veiculos: str = Form(...),
                observacoes: str = Form(""), consentimento: str = Form(...),
                site: str = Form(""), cof_ciencia: str = Form(""),
-               cof_documento_id: str = Form("")):
+               cof_documento_id: str = Form(""), cof_leitura_id: uuid.UUID | None = Form(None)):
     if site.strip():
         raise HTTPException(422, "Cadastro inválido.")
     now = time.monotonic()
@@ -363,7 +490,7 @@ def save(request: Request, nome: str = Form(...), email: str = Form(...),
         raise HTTPException(422, "Selecione a faixa de capital de giro e aceite o tratamento dos dados.")
     municipios = check_cities(cidades)
     frota = check_vehicles(veiculos)
-    if cof_ciencia != "sim" or not cof_documento_id:
+    if cof_ciencia != "sim" or not cof_documento_id or cof_leitura_id is None:
         raise HTTPException(422, "Consulte o COF da J&T e confirme a leitura antes de concluir.")
     identifier = uuid.uuid4()
     try:
@@ -374,15 +501,18 @@ def save(request: Request, nome: str = Form(...), email: str = Form(...),
                 doc = cur.fetchone()
                 if not doc:
                     raise HTTPException(503, "O COF ainda não foi disponibilizado pela J&T.")
-                accessed = cof_receipt(request, doc[0])
-                if str(doc[0]) != cof_documento_id or accessed is None:
-                    raise HTTPException(422, "Abra ou baixe a versão atual do COF e confirme a leitura.")
+                reading = read_session(cur, doc[0], cof_leitura_id)
+                if str(doc[0]) != cof_documento_id or not reading or reading[0] != reading[1] or reading[4] is None:
+                    raise HTTPException(422, "Conclua todas as páginas do COF antes de enviar.")
+                accessed = reading[2]
                 cur.execute("""INSERT INTO portal_talentos.candidatos
                     (id, nome, email, telefone, empresa, cidades, capital_faixa, veiculos,
-                     observacoes, cof_documento_id, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())""",
+                     observacoes, cof_documento_id, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em,
+                     cof_paginas_lidas, cof_total_paginas, cof_leitura_concluida_em)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW(),%s,%s,%s)""",
                     (identifier, nome, email.lower(), telefone, empresa, Jsonb(municipios), capital,
-                     Jsonb(frota), observacoes, doc[0], doc[1], doc[2], accessed))
+                     Jsonb(frota), observacoes, doc[0], doc[1], doc[2], accessed, reading[1], reading[0], reading[4]))
+                cur.execute("UPDATE portal_talentos.cof_leituras SET utilizada_em=NOW() WHERE id=%s", (cof_leitura_id,))
             db.commit()
     except psycopg.Error as exc:
         logger.error('Falha na transação do Portal de Talentos; SQLSTATE=%s', exc.sqlstate or 'unknown')
@@ -420,11 +550,11 @@ def list_candidates(status: str = "", uf: str = "", busca: str = "", limit: int 
             cur.execute("SELECT count(*) FROM portal_talentos.candidatos" + query, params)
             total = cur.fetchone()[0]
             cur.execute("""SELECT id, criado_em, nome, email, telefone, empresa, cidades,
-                                  capital_faixa, veiculos, observacoes, status, kof_nome, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em
+                                  capital_faixa, veiculos, observacoes, status, kof_nome, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em, cof_paginas_lidas, cof_total_paginas, cof_leitura_concluida_em
                            FROM portal_talentos.candidatos""" + query
                         + " ORDER BY criado_em DESC LIMIT %s OFFSET %s", params + [limit, offset])
             result = [dict(zip(["id", "criado_em", "nome", "email", "telefone", "empresa", "cidades",
-                                "capital", "veiculos", "observacoes", "status", "kof_nome", "cof_versao", "cof_sha256", "cof_acessado_em", "cof_ciencia_em"], row))
+                                "capital", "veiculos", "observacoes", "status", "kof_nome", "cof_versao", "cof_sha256", "cof_acessado_em", "cof_ciencia_em", "cof_paginas_lidas", "cof_total_paginas", "cof_leitura_concluida_em"], row))
                       for row in cur.fetchall()]
     return {"total": total, "registros": result}
 
@@ -469,21 +599,21 @@ def export_csv(_: bool = Depends(admin)):
     buffer = io.StringIO()
     writer = csv.writer(buffer, delimiter=";")
     writer.writerow(["Data", "Nome", "E-mail", "Telefone", "Empresa", "Cidades",
-                     "Capital de giro", "HR", "3/4", "Fiorino", "Status", "COF versão", "COF SHA-256", "COF acesso", "COF ciência", "Anexo legado", "Observações"])
+                     "Capital de giro", "HR", "3/4", "Fiorino", "Status", "COF versão", "COF SHA-256", "COF acesso", "COF ciência", "Anexo legado", "Observações", "Páginas lidas", "Total de páginas", "Leitura concluída"])
     with conn() as db:
         ensure_schema(db)
         with db.cursor() as cur:
             cur.execute("""SELECT criado_em, nome, email, telefone, empresa, cidades, capital_faixa,
-                                  veiculos, status, kof_nome, observacoes, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em
+                                  veiculos, status, kof_nome, observacoes, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em, cof_paginas_lidas, cof_total_paginas, cof_leitura_concluida_em
                            FROM portal_talentos.candidatos ORDER BY criado_em DESC LIMIT 10000""")
-            for d, n, e, t, emp, cities, cap, v, st, kof, obs, cv, ch, ca, cc in cur:
+            for d, n, e, t, emp, cities, cap, v, st, kof, obs, cv, ch, ca, cc, pl, pt, lc in cur:
                 def clean(x):
                     s = str(x or "")
                     return "'" + s if s[:1] in "=+-@\t\r" else s
                 writer.writerow([d.isoformat(), clean(n), clean(e), clean(t), clean(emp),
                                  clean(", ".join(c["nome"]+"/"+c["uf"] for c in cities)), cap,
                                  v.get("HR", 0), v.get("3/4", 0), v.get("FIORINO", 0),
-                                 st, clean(cv), clean(ch), ca.isoformat() if ca else "", cc.isoformat() if cc else "", clean(kof), clean(obs)])
+                                 st, clean(cv), clean(ch), ca.isoformat() if ca else "", cc.isoformat() if cc else "", clean(kof), clean(obs), pl if pl is not None else "", pt if pt is not None else "", lc.isoformat() if lc else ""])
     data = "\ufeff" + buffer.getvalue()
     return Response(data, media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="franqueados_jt.csv"'})
@@ -557,9 +687,9 @@ def export_excel(status: str = "", uf: str = "", busca: str = "", _: bool = Depe
     headings = ["Protocolo", "Data de cadastro (BRT)", "Nome", "E-mail", "Telefone / WhatsApp",
                 "Empresa / Razão social", "Estados", "Cidades de atuação", "Capital de giro",
                 "HR", "Caminhão 3/4", "Fiorino", "Total de veículos", "Status",
-                "COF versão", "COF SHA-256", "COF acesso (BRT)", "COF ciência (BRT)", "Anexo legado", "Observações", "Consentimento (BRT)"]
+                "COF versão", "COF SHA-256", "COF acesso (BRT)", "COF ciência (BRT)", "Anexo legado", "Observações", "Consentimento (BRT)", "Páginas lidas", "Total de páginas", "Leitura concluída (BRT)"]
     city_headers = ["Protocolo", "Nome", "UF", "Município", "Código IBGE"]
-    setup(ws, headings, [39, 23, 31, 36, 24, 33, 15, 65, 31, 10, 15, 12, 18, 19, 18, 68, 23, 23, 38, 60, 23])
+    setup(ws, headings, [39, 23, 31, 36, 24, 33, 15, 65, 31, 10, 15, 12, 18, 19, 18, 68, 23, 23, 38, 60, 23, 15, 18, 26])
     setup(cities_ws, city_headers, [39, 34, 9, 35, 17])
     count = city_count = 0
     with conn() as db:
@@ -568,10 +698,10 @@ def export_excel(status: str = "", uf: str = "", busca: str = "", _: bool = Depe
         with db.cursor(name="talentos_exportacao") as cur:
             cur.itersize = 500
             cur.execute("""SELECT id, criado_em, nome, email, telefone, empresa, cidades,
-                                  capital_faixa, veiculos, status, kof_nome, observacoes, consentimento_em, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em
+                                  capital_faixa, veiculos, status, kof_nome, observacoes, consentimento_em, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em, cof_paginas_lidas, cof_total_paginas, cof_leitura_concluida_em
                            FROM portal_talentos.candidatos""" + " WHERE " + " AND ".join(where)
                         + " ORDER BY criado_em DESC, id", params)
-            for pid, d, n, e, t, emp, cities, cap, v, st, kof, obs, consent, cv, ch, ca, cc in cur:
+            for pid, d, n, e, t, emp, cities, cap, v, st, kof, obs, consent, cv, ch, ca, cc, pl, pt, lc in cur:
                 hr, truck, fiorino = (int(v.get(k, 0)) for k in ("HR", "3/4", "FIORINO"))
                 count += 1
                 write_row(ws, [str(pid), d.astimezone(local_tz).replace(tzinfo=None), n, e, t, emp or "",
@@ -579,11 +709,11 @@ def export_excel(status: str = "", uf: str = "", busca: str = "", _: bool = Depe
                                ", ".join(c["nome"]+"/"+c["uf"] for c in cities),
                                capital_labels.get(cap, cap), hr, truck, fiorino, hr + truck + fiorino,
                                status_labels.get(st, st), cv or "", ch or "", ca.astimezone(local_tz).replace(tzinfo=None) if ca else None, cc.astimezone(local_tz).replace(tzinfo=None) if cc else None, kof or "", obs or "",
-                               consent.astimezone(local_tz).replace(tzinfo=None)])
+                               consent.astimezone(local_tz).replace(tzinfo=None), pl, pt, lc.astimezone(local_tz).replace(tzinfo=None) if lc else None])
                 for city in cities:
                     city_count += 1
                     write_row(cities_ws, [str(pid), n, city["uf"], city["nome"], str(city["id"])])
-    ws.auto_filter.ref = "A1:U" + str(count + 1)
+    ws.auto_filter.ref = "A1:X" + str(count + 1)
     cities_ws.auto_filter.ref = "A1:E" + str(city_count + 1)
     buffer = io.BytesIO()
     wb.save(buffer)
