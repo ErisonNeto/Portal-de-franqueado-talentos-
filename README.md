@@ -35,3 +35,6 @@ A nomenclatura pública é COF (Circular de Oferta de Franquia). Os campos inter
 
 ## COF oficial
 O administrador publica o PDF aprovado pelo painel /admin; o arquivo não integra o repositório público. O banco mantém a versão vigente e histórico em portal_talentos.cof_documentos. Novos cadastros não exigem upload e são bloqueados até o acesso ao documento vigente e declaração de ciência. A declaração é autodeclarada, não prova leitura integral nem assinatura de contrato.
+
+### Leitura integral do COF
+O leitor apresenta as páginas sequencialmente, exige rolagem até o fim e 15 segundos por página, e valida o avanço e tempo mínimo no servidor. O PostgreSQL registra sessão, total de páginas, páginas concluídas, início e término. Cada cadastro consome uma sessão integral concluída uma única vez. Baixar o PDF não libera o envio. O controle registra navegação e declaração, não comprova a compreensão do documento.
