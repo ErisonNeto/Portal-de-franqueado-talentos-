@@ -6,8 +6,8 @@ O projeto mantém a identidade dos dashboards regionais J&T: vermelho #d71920, f
 
 ## Funcionalidades previstas
 - Cadastro de contato, cidades/estados de atuação, faixa de capital de giro e frota (HR, 3/4 e Fiorino).
-- Upload obrigatório do COF (PDF/DOCX/XLSX).
-- Área administrativa protegida para pesquisar candidaturas, alterar status, baixar COF e exportar Excel (.xlsx) e CSV.
+- Consulta obrigatória do COF oficial publicado pelo administrador, download em PDF e registro de ciência.
+- Área administrativa protegida para pesquisar candidaturas, alterar status, publicar COF e exportar Excel (.xlsx) e CSV.
 - FastAPI + PostgreSQL Render (schema isolado `portal_talentos`).
 
 ## Executar
@@ -26,9 +26,12 @@ Runtime Python; build `pip install -r requirements.txt`; start `uvicorn main:app
 Anexos são armazenados no próprio PostgreSQL (bytea) e podem afetar a cota de espaço. Não use o disco efêmero do Render. Para produção, adicione antimalware, autenticação corporativa, retenção LGPD e proteção anti-spam distribuída.
 
 ### Exportação administrativa
-O botão **Exportar Excel** usa os filtros de estado, etapa e busca. O arquivo contém todos os cadastros correspondentes, com abas `Cadastros` e `Cidades de atuação`. O COF permanece no PostgreSQL e é baixado separadamente pela área administrativa. O formulário público não possui exportação, e todos os endpoints administrativos exigem autenticação. O endpoint `/health` valida a conexão real ao PostgreSQL.
+O botão **Exportar Excel** usa os filtros de estado, etapa e busca. O arquivo contém todos os cadastros correspondentes, com abas `Cadastros` e `Cidades de atuação`. Versão, hash, horário de acesso e ciência constam no Excel. Anexos legados ficam preservados. O formulário público não possui exportação, e todos os endpoints administrativos exigem autenticação. O endpoint `/health` valida a conexão real ao PostgreSQL.
 
 ### Regra de abrangência
 Cada cadastro permite múltiplos municípios de PA, AP e TO. O formulário exibe um estado por vez, preservando as seleções anteriores ao trocar de estado. A API valida cada município em sua respectiva UF, e todos são gravados em um único cadastro e exportados no Excel. O protocolo só é emitido após o commit no PostgreSQL.
 
 A nomenclatura pública é COF (Circular de Oferta de Franquia). Os campos internos legados `kof_*` permanecem para preservar a compatibilidade com os anexos já armazenados, sem migração destrutiva.
+
+## COF oficial
+O administrador publica o PDF aprovado pelo painel /admin; o arquivo não integra o repositório público. O banco mantém a versão vigente e histórico em portal_talentos.cof_documentos. Novos cadastros não exigem upload e são bloqueados até o acesso ao documento vigente e declaração de ciência. A declaração é autodeclarada, não prova leitura integral nem assinatura de contrato.

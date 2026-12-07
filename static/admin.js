@@ -24,7 +24,7 @@ async function load(){
   const city=document.createElement('div');city.append(text('strong',c.cidades.map(x=>x.nome+'/'+x.uf).join(', ')));tr.append(cell(city));
   tr.append(cell(capital[c.capital]||c.capital));
   tr.append(cell('HR '+(c.veiculos.HR||0)+' · 3/4 '+(c.veiculos['3/4']||0)+' · Fiorino '+(c.veiculos.FIORINO||0)));
-  const link=document.createElement('a');link.href='/api/admin/candidaturas/'+encodeURIComponent(c.id)+'/cof';link.textContent='Baixar COF ↓';link.title=c.kof_nome;tr.append(cell(link));
+  const info=document.createElement('div');if(c.cof_ciencia_em){info.append(text('strong','Ciência registrada'),text('small','Versão '+c.cof_versao),text('small',new Date(c.cof_ciencia_em).toLocaleString('pt-BR',{timeZone:'America/Belem'})));}else if(c.kof_nome){const link=document.createElement('a');link.href='/api/admin/candidaturas/'+encodeURIComponent(c.id)+'/cof';link.textContent='Anexo legado ↓';info.append(text('small','Sem registro de ciência'),link)}else{info.append(text('small','Sem registro de ciência'))}tr.append(cell(info));
   const select=document.createElement('select');select.setAttribute('aria-label','Alterar etapa de '+c.nome);
   for(const [v,l] of Object.entries(statuses)){const op=document.createElement('option');op.value=v;op.textContent=l;op.selected=v===c.status;select.append(op)}
   select.addEventListener('change',async()=>{select.disabled=true;try{const r=await fetch('/api/admin/candidaturas/'+c.id+'/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({status:select.value})});if(!r.ok)throw Error('Falha ao alterar status.');$('adminMessage').textContent='Etapa atualizada.';}catch(e){$('adminMessage').textContent=e.message;select.value=c.status}finally{select.disabled=false}});
@@ -43,3 +43,13 @@ $('exportExcel').addEventListener('click',function(){
  const p=new URLSearchParams({uf:$('uf').value,status:$('status').value,busca:$('search').value.trim()});
  this.href='/api/admin/exportar.xlsx?'+p.toString();
 });
+
+async function loadCofAdmin(){
+ try{const r=await fetch('/api/cof/status',{cache:'no-store'});if(!r.ok)throw Error('Não foi possível consultar o COF.');const d=await r.json();$('cofAdminStatus').textContent=d.disponivel?'Versão vigente: '+d.versao+' • '+d.nome:'Nenhum COF publicado. Os novos cadastros estão bloqueados.';}catch(e){$('cofAdminStatus').textContent=e.message;}
+}
+$('cofAdminForm').addEventListener('submit',async e=>{
+ e.preventDefault();const f=e.currentTarget;const d=new FormData(f);const button=$('cofPublish');const msg=$('cofAdminMessage');button.disabled=true;msg.textContent='Publicando documento...';
+ try{const r=await fetch('/api/admin/cof',{method:'POST',body:d});const out=await r.json();if(!r.ok)throw Error(typeof out.detail==='string'?out.detail:'Não foi possível publicar o COF.');msg.textContent='COF versão '+out.versao+' publicado. SHA-256: '+out.sha256;f.reset();await loadCofAdmin();}
+ catch(err){msg.textContent=err.message;}finally{button.disabled=false;}
+});
+loadCofAdmin();

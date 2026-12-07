@@ -112,6 +112,22 @@ def _create_schema(db):
         )""")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_talentos_criado ON portal_talentos.candidatos(criado_em DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_talentos_status ON portal_talentos.candidatos(status)")
+        cur.execute("""CREATE TABLE IF NOT EXISTS portal_talentos.cof_documentos (
+            id UUID PRIMARY KEY, versao VARCHAR(60) NOT NULL, nome VARCHAR(200) NOT NULL,
+            sha256 CHAR(64) NOT NULL, conteudo BYTEA NOT NULL,
+            publicado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(), ativo BOOLEAN NOT NULL DEFAULT FALSE
+        )""")
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_cof_ativo ON portal_talentos.cof_documentos(ativo) WHERE ativo")
+        cur.execute("""ALTER TABLE portal_talentos.candidatos
+            ALTER COLUMN kof_nome DROP NOT NULL,
+            ALTER COLUMN kof_mime DROP NOT NULL,
+            ALTER COLUMN kof_sha256 DROP NOT NULL,
+            ALTER COLUMN kof_conteudo DROP NOT NULL,
+            ADD COLUMN IF NOT EXISTS cof_documento_id UUID REFERENCES portal_talentos.cof_documentos(id),
+            ADD COLUMN IF NOT EXISTS cof_versao VARCHAR(60),
+            ADD COLUMN IF NOT EXISTS cof_sha256 CHAR(64),
+            ADD COLUMN IF NOT EXISTS cof_acessado_em TIMESTAMPTZ,
+            ADD COLUMN IF NOT EXISTS cof_ciencia_em TIMESTAMPTZ""")
 
 
 def admin(credentials: HTTPBasicCredentials | None = Depends(security)):
@@ -233,12 +249,98 @@ def municipalities(uf: str):
         raise HTTPException(503, "Não foi possível consultar o IBGE agora. Tente novamente.") from exc
 
 
+
+COF_COOKIE = "jt_cof_receipt"
+COF_TTL = 604800
+
+
+def cof_signature(value: str) -> str:
+    if not ADMIN_PASSWORD:
+        raise HTTPException(503, "Confirmação do COF indisponível.")
+    return hmac.new(ADMIN_PASSWORD.encode(), ("jt-cof-v1:" + value).encode(), hashlib.sha256).hexdigest()
+
+
+def cof_receipt(request: Request, document_id):
+    from datetime import datetime, timezone
+    try:
+        doc_id, stamp, signature = request.cookies.get(COF_COOKIE, "").split(".")
+        timestamp = int(stamp)
+        if doc_id != str(document_id) or not 0 <= int(time.time()) - timestamp <= COF_TTL:
+            return None
+        if not hmac.compare_digest(signature, cof_signature(doc_id + "." + stamp)):
+            return None
+        return datetime.fromtimestamp(timestamp, timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+@app.get("/api/cof/status")
+def cof_status(request: Request):
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute("SELECT id, versao, nome, sha256 FROM portal_talentos.cof_documentos WHERE ativo")
+            row = cur.fetchone()
+    if not row:
+        return {"disponivel": False, "consultado": False}
+    return {"disponivel": True, "id": str(row[0]), "versao": row[1], "nome": row[2],
+            "sha256": row[3], "consultado": bool(cof_receipt(request, row[0]))}
+
+
+@app.get("/api/cof/documento")
+def cof_document(request: Request, baixar: bool = False, versao_id: uuid.UUID | None = None):
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute("SELECT id, conteudo FROM portal_talentos.cof_documentos WHERE ativo")
+            row = cur.fetchone()
+    if not row:
+        raise HTTPException(503, "O COF ainda não foi disponibilizado pela J&T.")
+    if versao_id is not None and row[0] != versao_id:
+        raise HTTPException(409, "O COF foi atualizado. Consulte a nova versão.")
+    value = str(row[0]) + "." + str(int(time.time()))
+    response = Response(bytes(row[1]), media_type="application/pdf",
+                        headers={"Content-Disposition": ("attachment" if baixar else "inline") + '; filename="COF-JT-Express.pdf"'})
+    response.set_cookie(COF_COOKIE, value + "." + cof_signature(value), max_age=COF_TTL,
+                        httponly=True, secure=bool(os.getenv("RENDER")) or request.url.scheme == "https",
+                        samesite="lax", path="/")
+    return response
+
+
+@app.post("/api/admin/cof")
+def publish_cof(versao: str = Form(...), publicar: str = Form(...),
+                documento: UploadFile = File(...), _: bool = Depends(admin)):
+    versao = versao.strip()
+    if publicar != "sim" or not 1 <= len(versao) <= 60:
+        raise HTTPException(422, "Informe a versão e confirme a publicação aos candidatos.")
+    data = documento.file.read(MAX_FILE_BYTES + 1)
+    if not documento.filename or Path(documento.filename).suffix.lower() != ".pdf":
+        raise HTTPException(422, "Envie o COF original em PDF.")
+    if not data.startswith(b"%PDF-") or len(data) > MAX_FILE_BYTES or b"%%EOF" not in data[-2048:]:
+        raise HTTPException(422, "PDF inválido ou acima do limite de 8 MB.")
+    name = re.sub(r"[^\w.\- ()]", "_", Path(documento.filename).name)[:190]
+    digest = hashlib.sha256(data).hexdigest()
+    doc_id = uuid.uuid4()
+    with conn() as db:
+        ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(60271207)")
+            cur.execute("UPDATE portal_talentos.cof_documentos SET ativo=FALSE WHERE ativo")
+            cur.execute("""INSERT INTO portal_talentos.cof_documentos
+                         (id, versao, nome, sha256, conteudo, ativo)
+                         VALUES (%s,%s,%s,%s,%s,TRUE)""",
+                        (doc_id, versao, name, digest, data))
+        db.commit()
+    return {"ok": True, "id": str(doc_id), "versao": versao, "sha256": digest}
+
+
 @app.post("/api/candidaturas", status_code=201)
 def save(request: Request, nome: str = Form(...), email: str = Form(...),
                telefone: str = Form(...), empresa: str = Form(""), cidades: str = Form(...),
                capital: str = Form(...), veiculos: str = Form(...),
                observacoes: str = Form(""), consentimento: str = Form(...),
-               site: str = Form(""), kof: UploadFile = File(...)):
+               site: str = Form(""), cof_ciencia: str = Form(""),
+               cof_documento_id: str = Form("")):
     if site.strip():
         raise HTTPException(422, "Cadastro inválido.")
     now = time.monotonic()
@@ -261,20 +363,26 @@ def save(request: Request, nome: str = Form(...), email: str = Form(...),
         raise HTTPException(422, "Selecione a faixa de capital de giro e aceite o tratamento dos dados.")
     municipios = check_cities(cidades)
     frota = check_vehicles(veiculos)
-    data = kof.file.read(MAX_FILE_BYTES + 1)
-    mime = check_file(kof.filename or "", data)
-    safe_name = re.sub(r"[^\w.\- ]", "_", Path(kof.filename or "").name)[:190]
+    if cof_ciencia != "sim" or not cof_documento_id:
+        raise HTTPException(422, "Consulte o COF da J&T e confirme a leitura antes de concluir.")
     identifier = uuid.uuid4()
     try:
         with conn() as db:
             ensure_schema(db)
             with db.cursor() as cur:
+                cur.execute("SELECT id, versao, sha256 FROM portal_talentos.cof_documentos WHERE ativo FOR SHARE")
+                doc = cur.fetchone()
+                if not doc:
+                    raise HTTPException(503, "O COF ainda não foi disponibilizado pela J&T.")
+                accessed = cof_receipt(request, doc[0])
+                if str(doc[0]) != cof_documento_id or accessed is None:
+                    raise HTTPException(422, "Abra ou baixe a versão atual do COF e confirme a leitura.")
                 cur.execute("""INSERT INTO portal_talentos.candidatos
                     (id, nome, email, telefone, empresa, cidades, capital_faixa, veiculos,
-                     observacoes, kof_nome, kof_mime, kof_sha256, kof_conteudo)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                     observacoes, cof_documento_id, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())""",
                     (identifier, nome, email.lower(), telefone, empresa, Jsonb(municipios), capital,
-                     Jsonb(frota), observacoes, safe_name, mime, hashlib.sha256(data).hexdigest(), data))
+                     Jsonb(frota), observacoes, doc[0], doc[1], doc[2], accessed))
             db.commit()
     except psycopg.Error as exc:
         logger.error('Falha na transação do Portal de Talentos; SQLSTATE=%s', exc.sqlstate or 'unknown')
@@ -312,11 +420,11 @@ def list_candidates(status: str = "", uf: str = "", busca: str = "", limit: int 
             cur.execute("SELECT count(*) FROM portal_talentos.candidatos" + query, params)
             total = cur.fetchone()[0]
             cur.execute("""SELECT id, criado_em, nome, email, telefone, empresa, cidades,
-                                  capital_faixa, veiculos, observacoes, status, kof_nome
+                                  capital_faixa, veiculos, observacoes, status, kof_nome, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em
                            FROM portal_talentos.candidatos""" + query
                         + " ORDER BY criado_em DESC LIMIT %s OFFSET %s", params + [limit, offset])
             result = [dict(zip(["id", "criado_em", "nome", "email", "telefone", "empresa", "cidades",
-                                "capital", "veiculos", "observacoes", "status", "kof_nome"], row))
+                                "capital", "veiculos", "observacoes", "status", "kof_nome", "cof_versao", "cof_sha256", "cof_acessado_em", "cof_ciencia_em"], row))
                       for row in cur.fetchall()]
     return {"total": total, "registros": result}
 
@@ -349,8 +457,8 @@ def download(candidate_id: uuid.UUID, _: bool = Depends(admin)):
         with db.cursor() as cur:
             cur.execute("SELECT kof_nome, kof_conteudo FROM portal_talentos.candidatos WHERE id=%s", (candidate_id,))
             row = cur.fetchone()
-    if not row:
-        raise HTTPException(404, "Documento não encontrado.")
+    if not row or row[1] is None:
+        raise HTTPException(404, "Anexo legado não encontrado.")
     name = re.sub(r"[^A-Za-z0-9._-]", "_", row[0]) or "COF.pdf"
     return Response(bytes(row[1]), media_type="application/octet-stream",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
@@ -361,21 +469,21 @@ def export_csv(_: bool = Depends(admin)):
     buffer = io.StringIO()
     writer = csv.writer(buffer, delimiter=";")
     writer.writerow(["Data", "Nome", "E-mail", "Telefone", "Empresa", "Cidades",
-                     "Capital de giro", "HR", "3/4", "Fiorino", "Status", "COF", "Observações"])
+                     "Capital de giro", "HR", "3/4", "Fiorino", "Status", "COF versão", "COF SHA-256", "COF acesso", "COF ciência", "Anexo legado", "Observações"])
     with conn() as db:
         ensure_schema(db)
         with db.cursor() as cur:
             cur.execute("""SELECT criado_em, nome, email, telefone, empresa, cidades, capital_faixa,
-                                  veiculos, status, kof_nome, observacoes
+                                  veiculos, status, kof_nome, observacoes, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em
                            FROM portal_talentos.candidatos ORDER BY criado_em DESC LIMIT 10000""")
-            for d, n, e, t, emp, cities, cap, v, st, kof, obs in cur:
+            for d, n, e, t, emp, cities, cap, v, st, kof, obs, cv, ch, ca, cc in cur:
                 def clean(x):
                     s = str(x or "")
                     return "'" + s if s[:1] in "=+-@\t\r" else s
                 writer.writerow([d.isoformat(), clean(n), clean(e), clean(t), clean(emp),
                                  clean(", ".join(c["nome"]+"/"+c["uf"] for c in cities)), cap,
                                  v.get("HR", 0), v.get("3/4", 0), v.get("FIORINO", 0),
-                                 st, clean(kof), clean(obs)])
+                                 st, clean(cv), clean(ch), ca.isoformat() if ca else "", cc.isoformat() if cc else "", clean(kof), clean(obs)])
     data = "\ufeff" + buffer.getvalue()
     return Response(data, media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="franqueados_jt.csv"'})
@@ -449,9 +557,9 @@ def export_excel(status: str = "", uf: str = "", busca: str = "", _: bool = Depe
     headings = ["Protocolo", "Data de cadastro (BRT)", "Nome", "E-mail", "Telefone / WhatsApp",
                 "Empresa / Razão social", "Estados", "Cidades de atuação", "Capital de giro",
                 "HR", "Caminhão 3/4", "Fiorino", "Total de veículos", "Status",
-                "Nome do COF", "Observações", "Consentimento (BRT)"]
+                "COF versão", "COF SHA-256", "COF acesso (BRT)", "COF ciência (BRT)", "Anexo legado", "Observações", "Consentimento (BRT)"]
     city_headers = ["Protocolo", "Nome", "UF", "Município", "Código IBGE"]
-    setup(ws, headings, [39, 23, 31, 36, 24, 33, 15, 65, 31, 10, 15, 12, 18, 19, 38, 60, 23])
+    setup(ws, headings, [39, 23, 31, 36, 24, 33, 15, 65, 31, 10, 15, 12, 18, 19, 18, 68, 23, 23, 38, 60, 23])
     setup(cities_ws, city_headers, [39, 34, 9, 35, 17])
     count = city_count = 0
     with conn() as db:
@@ -460,22 +568,22 @@ def export_excel(status: str = "", uf: str = "", busca: str = "", _: bool = Depe
         with db.cursor(name="talentos_exportacao") as cur:
             cur.itersize = 500
             cur.execute("""SELECT id, criado_em, nome, email, telefone, empresa, cidades,
-                                  capital_faixa, veiculos, status, kof_nome, observacoes, consentimento_em
+                                  capital_faixa, veiculos, status, kof_nome, observacoes, consentimento_em, cof_versao, cof_sha256, cof_acessado_em, cof_ciencia_em
                            FROM portal_talentos.candidatos""" + " WHERE " + " AND ".join(where)
                         + " ORDER BY criado_em DESC, id", params)
-            for pid, d, n, e, t, emp, cities, cap, v, st, kof, obs, consent in cur:
+            for pid, d, n, e, t, emp, cities, cap, v, st, kof, obs, consent, cv, ch, ca, cc in cur:
                 hr, truck, fiorino = (int(v.get(k, 0)) for k in ("HR", "3/4", "FIORINO"))
                 count += 1
                 write_row(ws, [str(pid), d.astimezone(local_tz).replace(tzinfo=None), n, e, t, emp or "",
                                ", ".join(sorted({c["uf"] for c in cities})),
                                ", ".join(c["nome"]+"/"+c["uf"] for c in cities),
                                capital_labels.get(cap, cap), hr, truck, fiorino, hr + truck + fiorino,
-                               status_labels.get(st, st), kof, obs or "",
+                               status_labels.get(st, st), cv or "", ch or "", ca.astimezone(local_tz).replace(tzinfo=None) if ca else None, cc.astimezone(local_tz).replace(tzinfo=None) if cc else None, kof or "", obs or "",
                                consent.astimezone(local_tz).replace(tzinfo=None)])
                 for city in cities:
                     city_count += 1
                     write_row(cities_ws, [str(pid), n, city["uf"], city["nome"], str(city["id"])])
-    ws.auto_filter.ref = "A1:Q" + str(count + 1)
+    ws.auto_filter.ref = "A1:U" + str(count + 1)
     cities_ws.auto_filter.ref = "A1:E" + str(city_count + 1)
     buffer = io.BytesIO()
     wb.save(buffer)

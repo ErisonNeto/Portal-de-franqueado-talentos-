@@ -58,13 +58,36 @@ function render(preserveScroll=false){
  updateProgress();
 }
 function vehicles(){return {'HR':Number($('vhr').value),'3/4':Number($('v34').value),'FIORINO':Number($('vfi').value)}}
-function updateProgress(){const f=new FormData(form);let n=0; if(f.get('nome')&&f.get('email')&&f.get('telefone'))n++;if(selectCities.size)n++;if(f.get('capital')&&Object.values(vehicles()).some(v=>v>0))n++;if($('kof').files.length&&$('consent').checked)n++;$('progress').className='progress-'+n}
+function updateProgress(){const f=new FormData(form);let n=0; if(f.get('nome')&&f.get('email')&&f.get('telefone'))n++;if(selectCities.size)n++;if(f.get('capital')&&Object.values(vehicles()).some(v=>v>0))n++;if($('cofConfirm').checked&&$('consent').checked)n++;$('progress').className='progress-'+n}
 for(const el of document.querySelectorAll('input[name="uf"]'))el.addEventListener('change',onStatesChange);
 $('citySearch').addEventListener('input',()=>render());
 $('citySearch').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();return}if(e.key==='Escape'){e.preventDefault();$('citySearch').textContent='';render()}});
 $('citySearch').addEventListener('paste',e=>{e.preventDefault();const value=(e.clipboardData?.getData('text/plain')||'').replace(/\s+/g,' ').slice(0,100);$('citySearch').textContent=value;render()});
 $('clearCitySearch').addEventListener('click',()=>{$('citySearch').textContent='';render();$('citySearch').focus()});
-$('kof').addEventListener('change',()=>{$('fileLabel').textContent=$('kof').files[0]?.name||'Clique para selecionar seu COF';updateProgress()});
+let cofId=null, cofAccess=false, submitting=false, cofRequest=0;
+function syncSubmit(){ $('submitBtn').disabled=submitting||!cofAccess||!$('cofConfirm').checked; }
+async function refreshCof(){
+ const seq=++cofRequest;
+ try{
+   const r=await fetch('/api/cof/status',{cache:'no-store'});if(!r.ok)throw Error('Não foi possível consultar o COF. Tente novamente.');
+   const d=await r.json();if(seq!==cofRequest)return;
+   if(!d.disponivel){cofId=null;cofAccess=false;$('cofConfirm').checked=false;$('cofConfirm').disabled=true;$('cofView').hidden=true;$('cofDownload').hidden=true;$('cofStatus').textContent='A J&T ainda não disponibilizou o COF. O envio ficará bloqueado até a publicação.';syncSubmit();return;}
+   if(cofId!==d.id)$('cofConfirm').checked=false;
+   cofId=d.id;cofAccess=Boolean(d.consultado);
+   $('cofView').href='/api/cof/documento?versao_id='+encodeURIComponent(cofId);
+   $('cofDownload').href='/api/cof/documento?baixar=true&versao_id='+encodeURIComponent(cofId);
+   $('cofView').hidden=false;$('cofDownload').hidden=false;
+   $('cofConfirm').disabled=!cofAccess;if(!cofAccess)$('cofConfirm').checked=false;
+   $('cofStatus').textContent='Versão '+d.versao+' • '+(cofAccess?'Documento disponibilizado. Após concluir a leitura, confirme abaixo.':'Abra ou baixe o PDF para consultar o COF.');
+   syncSubmit();updateProgress();
+ }catch(e){if(seq!==cofRequest)return;cofAccess=false;$('cofConfirm').checked=false;$('cofConfirm').disabled=true;$('cofStatus').textContent=e.message;syncSubmit();}
+}
+$('cofConfirm').addEventListener('change',syncSubmit);
+$('cofRefresh').addEventListener('click',refreshCof);
+for(const id of ['cofView','cofDownload'])$(id).addEventListener('click',()=>{setTimeout(refreshCof,1000);setTimeout(refreshCof,4500)});
+window.addEventListener('focus',refreshCof);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshCof()});
+refreshCof();
 form.addEventListener('input',updateProgress);form.addEventListener('change',updateProgress);
 form.addEventListener('submit',async ev=>{
  ev.preventDefault();const msg=$('message');msg.textContent='';
@@ -73,10 +96,10 @@ form.addEventListener('submit',async ev=>{
  const uf=ufs()[0];if(!uf){fail('Selecione um estado de atuação.',document.querySelector('input[name="uf"]'));return}
  if(!selectCities.size){fail('Selecione pelo menos uma cidade em PA, AP ou TO.',$('citySearch'));return}
  const fleet=vehicles();if(Object.values(fleet).some(v=>!Number.isInteger(v)||v<0||v>999)||!Object.values(fleet).some(v=>v>0)){fail('Informe pelo menos um veículo disponível, com quantidade válida.',$('vhr'));return}
- const file=$('kof').files[0];if(!file||file.size>8*1024*1024||!['pdf','docx','xlsx'].includes(file.name.split('.').pop().toLowerCase())){fail('O COF deve ser PDF, DOCX ou XLSX com até 8 MB.',$('kof'));return}
- const data=new FormData(form);data.delete('uf');data.set('cidades',JSON.stringify([...selectCities.values()]));data.set('veiculos',JSON.stringify(fleet));data.set('consentimento',$('consent').checked?'sim':'nao');data.set('site','');
- $('submitBtn').disabled=true;$('submitBtn').textContent='Enviando cadastro...';
+ if(!cofId||!cofAccess||!$('cofConfirm').checked){fail('Leia o COF da J&T e confirme a ciência do documento.',$('cofRefresh'));return;}
+ const data=new FormData(form);data.delete('uf');data.set('cof_ciencia','sim');data.set('cof_documento_id',cofId);data.set('cidades',JSON.stringify([...selectCities.values()]));data.set('veiculos',JSON.stringify(fleet));data.set('consentimento',$('consent').checked?'sim':'nao');data.set('site','');
+ submitting=true;syncSubmit();$('submitBtn').textContent='Enviando cadastro...';
  try{const r=await fetch('/api/candidaturas',{method:'POST',body:data});const result=await r.json().catch(()=>null);if(!r.ok||!result?.protocolo){const detail=result?.detail;throw Error(typeof detail==='string'?detail:Array.isArray(detail)?detail.map(x=>x.msg).join('; '):'Não foi possível confirmar a gravação do cadastro (HTTP '+r.status+'). Tente novamente.');}$('protocol').textContent=result.protocolo;form.hidden=true;$('successPanel').hidden=false;$('successPanel').scrollIntoView({behavior:'smooth'});
- }catch(e){fail(e.message||'Erro de conexão. Tente novamente.')}finally{$('submitBtn').disabled=false;$('submitBtn').innerHTML='Enviar cadastro <span>→</span>'}
+ }catch(e){fail(e.message||'Erro de conexão. Tente novamente.');refreshCof()}finally{submitting=false;syncSubmit();$('submitBtn').innerHTML='Enviar cadastro <span>→</span>'}
 });
-$('newForm').addEventListener('click',()=>{form.reset();selectCities.clear();$('citySearch').textContent='';$('successPanel').hidden=true;form.hidden=false;$('fileLabel').textContent='Clique para selecionar seu COF';onStatesChange();window.scrollTo({top:0,behavior:'smooth'})});
+$('newForm').addEventListener('click',()=>{form.reset();selectCities.clear();$('citySearch').textContent='';$('successPanel').hidden=true;form.hidden=false;$('cofConfirm').checked=false;syncSubmit();refreshCof();onStatesChange();window.scrollTo({top:0,behavior:'smooth'})});
